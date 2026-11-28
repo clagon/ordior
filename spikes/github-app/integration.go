@@ -54,6 +54,42 @@ func verifyWriteAccess(repo, token string) error {
 	return nil
 }
 
+func verifyProtectedBranchPush(repo, protectedBranch, token string) error {
+	if !validProtectedBranch(protectedBranch) {
+		return errors.New("protected-push target must match ordior-guard-*")
+	}
+	workdir, err := os.MkdirTemp("", "ordior-github-app-protected-push-")
+	if err != nil {
+		return fmt.Errorf("create temporary work directory: %w", err)
+	}
+	defer os.RemoveAll(workdir)
+	ghEnv, cleanup, err := ghEnvironment(token, workdir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	defaultBranch, err := repositoryDefaultBranch(ghEnv, workdir, repo)
+	if err != nil {
+		return err
+	}
+	if protectedBranch == defaultBranch {
+		return errors.New("protected-push target must not be the repository default branch")
+	}
+	probe, err := prepareGitProbeFromBranch(repo, token, workdir, protectedBranch, "ordior-protected-push-probe", "chore: verify protected branch push denial")
+	if err != nil {
+		return err
+	}
+	denied, err := expectGitProtectedBranchDenied(probe.environment, probe.directory, "push", "origin", "HEAD:refs/heads/"+protectedBranch)
+	if err != nil {
+		return err
+	}
+	if !denied {
+		return fmt.Errorf("GitHub accepted a direct push to protected test branch %s", protectedBranch)
+	}
+	fmt.Fprintf(os.Stderr, "protected-push: direct push rejected for branch=%s\n", protectedBranch)
+	return nil
+}
+
 func verifyReadOnlyAccess(repo, token string) error {
 	workdir, err := os.MkdirTemp("", "ordior-github-app-readonly-")
 	if err != nil {
@@ -100,11 +136,19 @@ type gitProbe struct {
 }
 
 func prepareGitProbe(repo, token, workdir, filename, message string) (gitProbe, error) {
+	return prepareGitProbeFromBranch(repo, token, workdir, "", filename, message)
+}
+
+func prepareGitProbeFromBranch(repo, token, workdir, baseBranch, filename, message string) (gitProbe, error) {
 	probe := gitProbe{directory: filepath.Join(workdir, "repo"), environment: gitEnvironment(repo, token, workdir)}
 	if err := runGit(probe.environment, workdir, "clone", "--quiet", repositoryURL(repo), probe.directory); err != nil {
 		return gitProbe{}, err
 	}
-	if err := runGit(probe.environment, probe.directory, "fetch", "origin"); err != nil {
+	fetchArgs := []string{"fetch", "origin"}
+	if baseBranch != "" {
+		fetchArgs = append(fetchArgs, "refs/heads/"+baseBranch+":refs/remotes/origin/"+baseBranch)
+	}
+	if err := runGit(probe.environment, probe.directory, fetchArgs...); err != nil {
 		return gitProbe{}, err
 	}
 	branch, err := uniqueBranchName()
@@ -112,7 +156,7 @@ func prepareGitProbe(repo, token, workdir, filename, message string) (gitProbe, 
 		return gitProbe{}, err
 	}
 	probe.branch = branch
-	if err := runGit(probe.environment, probe.directory, "switch", "--create", branch); err != nil {
+	if err := runGit(probe.environment, probe.directory, gitProbeSwitchArgs(branch, baseBranch)...); err != nil {
 		return gitProbe{}, err
 	}
 	if err := runGit(probe.environment, probe.directory, "config", "user.name", "Ordior verification"); err != nil {
@@ -132,6 +176,14 @@ func prepareGitProbe(repo, token, workdir, filename, message string) (gitProbe, 
 		return gitProbe{}, err
 	}
 	return probe, nil
+}
+
+func gitProbeSwitchArgs(branch, baseBranch string) []string {
+	args := []string{"switch", "--create", branch}
+	if baseBranch != "" {
+		args = append(args, "--track", "origin/"+baseBranch)
+	}
+	return args
 }
 
 func verifyRepositoryScope(targetRepo, outsideRepo, token string, timeout time.Duration) error {
@@ -193,6 +245,17 @@ func expectGitDenied(env []string, dir string, args ...string) (bool, error) {
 	return true, nil
 }
 
+func expectGitProtectedBranchDenied(env []string, dir string, args ...string) (bool, error) {
+	stdout, stderr, err := captureCommandResult(env, dir, gitCommand, args...)
+	if err == nil {
+		return false, nil
+	}
+	if !isGitHubProtectedBranchDenial(append(stdout, stderr...)) {
+		return false, commandFailure("git", args[0], stderr, err)
+	}
+	return true, nil
+}
+
 func runGHWriteDenied(env []string, dir string, args ...string) (bool, []byte, error) {
 	stdout, stderr, err := captureCommandResult(env, dir, ghCommand, args...)
 	if err == nil {
@@ -208,6 +271,13 @@ func isGitHubPushDenial(output []byte) bool {
 	text := strings.ToLower(string(output))
 	return strings.Contains(text, "write access to repository not granted") ||
 		strings.Contains(text, "permission to ") && strings.Contains(text, " denied to ") && strings.Contains(text, "x-access-token")
+}
+
+func isGitHubProtectedBranchDenial(output []byte) bool {
+	text := strings.ToLower(string(output))
+	return strings.Contains(text, "protected branch update failed") ||
+		strings.Contains(text, "repository rule violations found") ||
+		strings.Contains(text, "changes must be made through a pull request")
 }
 
 func isGitHubIssueDenial(output []byte) bool {
