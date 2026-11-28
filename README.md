@@ -14,17 +14,9 @@
 
 ## 開発の始め方
 
-- [初期仕様](docs/bootstrap.md) と [用語集](GLOSSARY.md) を確認する。
-- [Phase 0のIssue案](docs/phase-0.md) から、合意済みの検証Issueを登録する。
+- [用語集](GLOSSARY.md) を確認する。初期仕様とPhase 0の検証計画は別途整備予定。
 - [開発ルール](AGENTS.md) と [Factory Skills](docs/factory-skills.md) に従ってIssue単位で開発する。
 
-Codex用Skillsは `.agents/skills/` に配置済み。Claude Codeにも同じ内容を使う場合、Linux/WSLのリポジトリルートで、既存設定がないことを確認して次を実行する。
-
-```bash
-mkdir -p .claude
-ln -s ../.agents/skills .claude/skills
-```
-
-リンクの認識は各ハーネスで確認する。利用できない環境では個人側のSkills設定で同じディレクトリを登録するか、手動コピーで代替する。コピーした場合は別の正本として編集しない。
+Codex用Skillsの正本は [`.agents/skills/`](.agents/skills/) に配置する。Claude Code用の `.claude/skills` は同じディレクトリへのシンボリックリンクとする。Linux/WSLではclone後にリンクとSkillの認識を確認する。リンクを利用できない環境では、個人側のSkills設定または手動コピーで代替し、正本を重複管理しない。
 
 公開ライセンスは未決定。Publicリポジトリであること自体は、利用・再配布の許諾を意味しない。
