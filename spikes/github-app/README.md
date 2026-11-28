@@ -58,7 +58,7 @@ GO111MODULE=off go run . \
   -mode readonly
 ```
 
-拒否は GitHub の 403/404 または `Resource not accessible by integration` 等で確認する。通信障害など、権限拒否と識別できない失敗は成功扱いしない。読み取り専用 token が誤って push/Issue 作成できた場合はコマンドを失敗にし、作成されたブランチ名や Issue URL を出力する。
+拒否は GitHub が返す push 拒否または `Resource not accessible by integration` で確認する。ローカル権限エラー、通信障害、rate limit、その他の曖昧なエラーは成功扱いしない。読み取り専用 token が誤って push/Issue 作成できた場合はコマンドを失敗にし、作成されたブランチ名や Issue URL を出力する。
 
 ## 対象外 repository の拒否確認
 
@@ -74,15 +74,16 @@ GO111MODULE=off go run . \
   -outside-repository YOUR_ACCOUNT/private-not-installed
 ```
 
-発行された token で対象外 repository を読み取れず、GitHub API が 403 または 404 を返すことを確認する。GitHub はアクセス権のない private repository を 404 として返す場合がある。
+同じ token で最初に対象 repository の読み取りが成功することを確かめてから、対象外 repository を読み取ります。対象外は GitHub API の 404 だけを拒否として扱います。403、rate limit、通信障害などは検証不能として失敗します。GitHub はアクセス権のない private repository を 404 として返すため、対象外 repository が実在する private repository であることを事前に確認してください。
 
 ## token の期限・再実行・中断
 
 - App JWT の有効期間は9分で、GitHub の上限10分以内。`iat` は時計ずれを考慮して現在時刻より60秒前に設定する。
-- installation token は応答の `expires_at` を記録し、GitHub の期限（通常1時間）を表示する。token はキャッシュ・更新せず、各実行で新しく発行する。
+- installation token は応答の `expires_at` を記録し、GitHub の期限（通常1時間）を表示する。検証終了・失敗・Ctrl-C のいずれでも revoke API を呼び、成功時は失効を表示する。revoke に失敗した場合はコマンドを失敗にし、自然失効する期限を表示する。
 - 検証中に token が期限切れになった場合は GitHub の認証エラーで終了する。コマンドを再実行すると新しい JWT/token を発行する。期限切れ後の操作を自動再試行しない。
-- Ctrl-C/SIGTERM は現在の HTTP/Git/gh 子プロセスを停止し、通常は一時作業ディレクトリを削除する。SIGKILL やホスト停止では削除処理が実行されない場合があるが、一時ディレクトリに token や秘密鍵は保存しない。残った検証ファイルは手動で削除する。
-- token は親 Go プロセスのメモリと Git/gh 子プロセスの一時環境にだけ渡す。Git の既存 credential helper を無効にし、Git credential helper は検証対象の HTTPS repository にだけ token を返す。GitHub CLI は一時 `GH_CONFIG_DIR` と `GH_TOKEN` を使い、既存の認証設定や永続 credential store を利用しない。
+- Ctrl-C/SIGTERM は現在の HTTP/Git/gh 子プロセスを停止し、revoke を試みて一時作業ディレクトリを削除する。SIGKILL やホスト停止では削除/revoke 処理が実行されない場合があり、その場合 token は期限まで有効なままになる。一時ディレクトリに token や秘密鍵は保存しない。残った検証ファイルは手動で削除する。
+- token は親 Go プロセスのメモリと Git/gh 子プロセスの一時環境にだけ渡す。Git の既存 credential helper を無効にし、Git credential helper は検証対象の HTTPS repository にだけ token を返す。GitHub CLI は一時 `HOME`、`GH_CONFIG_DIR`、`GH_TOKEN` を使い、既存の認証設定や永続 credential store を利用しない。子プロセス環境の token は同じ OS ユーザーの別プロセスから読まれる可能性があるため、信頼できる隔離環境で実行する。
+- 子プロセスには `PATH` と locale 以外のホスト環境変数を引き継がず、GitHub API の HTTP proxy 設定も使わない。`GIT_*`、`GH_*` の既存設定・trace/debug、作業ディレクトリ上書きを切り離して実行する。PATH にある `git` と `gh` は信頼できるバイナリを使う。
 
 ## PR に残す実測結果
 

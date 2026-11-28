@@ -10,6 +10,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -77,7 +80,7 @@ func TestPermissionsForModeNarrowsWriteToRead(t *testing.T) {
 
 func TestVerifyTokenRejectsExpiredInstallationToken(t *testing.T) {
 	now := time.Now()
-	request := tokenRequest{Repositories: []string{"owner/test-repo"}, Permissions: permissionsForMode("readonly")}
+	request := tokenRequest{Repositories: []string{"test-repo"}, Permissions: permissionsForMode("readonly")}
 	response := tokenResponse{
 		ExpiresAt:    now.Add(-time.Second),
 		Permissions:  map[string]string{"metadata": "read", "contents": "read", "issues": "read", "pull_requests": "read"},
@@ -90,7 +93,7 @@ func TestVerifyTokenRejectsExpiredInstallationToken(t *testing.T) {
 
 func TestVerifyTokenScopeRejectsBroaderRepositoriesOrPermissions(t *testing.T) {
 	request := tokenRequest{
-		Repositories: []string{"owner/test-repo"},
+		Repositories: []string{"test-repo"},
 		Permissions:  map[string]string{"contents": "read", "issues": "read", "pull_requests": "read"},
 	}
 	valid := tokenResponse{
@@ -134,7 +137,7 @@ func TestInstallationTokenRequestScopesOneRepositoryAndPermissions(t *testing.T)
 	})}
 
 	request := tokenRequest{
-		Repositories: []string{"owner/test-repo"},
+		Repositories: []string{"test-repo"},
 		Permissions:  map[string]string{"contents": "read", "issues": "read", "pull_requests": "read"},
 	}
 	response, err := createInstallationTokenAt("https://api.github.test", 42, request, "app-jwt", client)
@@ -144,7 +147,7 @@ func TestInstallationTokenRequestScopesOneRepositoryAndPermissions(t *testing.T)
 	if response.Token != "installation-token" || response.ExpiresAt.IsZero() {
 		t.Fatalf("token response = %#v", response)
 	}
-	if len(gotRequest.Repositories) != 1 || gotRequest.Repositories[0] != "owner/test-repo" {
+	if len(gotRequest.Repositories) != 1 || gotRequest.Repositories[0] != "test-repo" {
 		t.Fatalf("requested repositories = %v", gotRequest.Repositories)
 	}
 	if !equalPermissions(gotRequest.Permissions, request.Permissions) {
@@ -152,10 +155,97 @@ func TestInstallationTokenRequestScopesOneRepositoryAndPermissions(t *testing.T)
 	}
 }
 
+func TestInstallationTokenFailureDoesNotExposeResponseBody(t *testing.T) {
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(r, http.StatusForbidden, `{"message":"dummy-installation-token"}`), nil
+	})}
+	_, err := createInstallationTokenAt("https://api.github.test", 42, tokenRequest{}, "dummy-jwt", client)
+	if err == nil {
+		t.Fatal("accepted a denied token request")
+	}
+	if strings.Contains(err.Error(), "dummy-installation-token") {
+		t.Fatalf("error exposed response body: %v", err)
+	}
+}
+
+func TestVerifyRepositoryScopeChecksTargetBeforeOutsideRepository(t *testing.T) {
+	var paths []string
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer dummy-token" {
+			t.Errorf("authorization header = %q", r.Header.Get("Authorization"))
+		}
+		status := http.StatusOK
+		if r.URL.Path == "/repos/owner/private-outside" {
+			status = http.StatusNotFound
+		}
+		return jsonResponse(r, status, `{"message":"Not Found"}`), nil
+	})}
+	if err := verifyRepositoryScopeWithClient("owner/test-repo", "owner/private-outside", "dummy-token", client); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/repos/owner/test-repo", "/repos/owner/private-outside"}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("repository checks = %v, want %v", paths, want)
+	}
+}
+
+func TestVerifyRepositoryScopeDoesNotPassWhenTargetReadFails(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return jsonResponse(r, http.StatusForbidden, `{"message":"API rate limit exceeded"}`), nil
+	})}
+	if err := verifyRepositoryScopeWithClient("owner/test-repo", "owner/private-outside", "dummy-token", client); err == nil {
+		t.Fatal("accepted scope check when target read failed")
+	}
+	if calls != 1 {
+		t.Fatalf("repository calls = %d, want only the failed target read", calls)
+	}
+}
+
+func TestRevokeInstallationTokenUsesBearerAndHidesResponseBody(t *testing.T) {
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/installation/token" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer dummy-token" {
+			t.Errorf("authorization header = %q", r.Header.Get("Authorization"))
+		}
+		return jsonResponse(r, http.StatusNoContent, ""), nil
+	})}
+	if err := revokeInstallationTokenWithClient("dummy-token", client); err != nil {
+		t.Fatal(err)
+	}
+
+	failingClient := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(r, http.StatusForbidden, "dummy-token must not appear in errors"), nil
+	})}
+	err := revokeInstallationTokenWithClient("dummy-token", failingClient)
+	if err == nil || strings.Contains(err.Error(), "dummy-token") {
+		t.Fatalf("revoke error = %v, want sanitized status", err)
+	}
+}
+
+func TestRepositoryNameUsesGitHubTokenRequestFormat(t *testing.T) {
+	if got := repositoryName("owner/test-repo"); got != "test-repo" {
+		t.Fatalf("repositoryName() = %q, want test-repo", got)
+	}
+}
+
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (fn roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return fn(request)
+}
+
+func jsonResponse(request *http.Request, status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    request,
+	}
 }
 
 func TestGitCredentialHelperReturnsOnlyForExactHTTPSRepository(t *testing.T) {
@@ -181,6 +271,39 @@ func TestGitCredentialHelperReturnsOnlyForExactHTTPSRepository(t *testing.T) {
 	}
 }
 
+func TestGitCredentialFillPassesRepositoryPathToHelper(t *testing.T) {
+	workdir := t.TempDir()
+	inputPath := filepath.Join(workdir, "helper-input")
+	helperPath := filepath.Join(workdir, "credential-helper")
+	helper := "#!/bin/sh\nif [ \"$2\" = get ]; then cat > \"$ORDIOR_TEST_GIT_INPUT\"; printf 'username=x-access-token\\npassword=dummy-token\\n\\n'; fi\n"
+	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(gitEnvironmentWithHelper("owner/test-repo", "dummy-token", workdir, helperPath), "ORDIOR_TEST_GIT_INPUT="+inputPath)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(git, "credential", "fill")
+	cmd.Dir = workdir
+	cmd.Env = env
+	cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\npath=owner/test-repo.git\n\n")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git credential fill: %v", err)
+	}
+	if !strings.Contains(string(output), "password=dummy-token") {
+		t.Fatalf("credential fill output omitted the dummy credential: %q", output)
+	}
+	input, err := os.ReadFile(inputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(input), "path=owner/test-repo.git") {
+		t.Fatalf("credential helper input omitted repository path: %q", input)
+	}
+}
+
 func TestValidateOptionsRequiresScopeTarget(t *testing.T) {
 	valid := options{appID: 1, installationID: 2, repository: "owner/test-repo", privateKeyPath: "key.pem", mode: "write", requestTimeout: time.Second}
 	if err := validateOptions(valid); err != nil {
@@ -200,28 +323,83 @@ func TestOutOfScopeAccessRequiresAuthorizationFailure(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		status int
-		body   string
 		want   bool
 	}{
-		{name: "private repository hidden", status: http.StatusNotFound, body: `{"message":"Not Found"}`, want: true},
-		{name: "integration denied", status: http.StatusForbidden, body: `{"message":"Resource not accessible by integration"}`, want: true},
-		{name: "rate limited", status: http.StatusForbidden, body: `{"message":"API rate limit exceeded"}`},
-		{name: "public repository", status: http.StatusOK, body: `{}`},
+		{name: "private repository hidden", status: http.StatusNotFound, want: true},
+		{name: "forbidden", status: http.StatusForbidden},
+		{name: "rate limited", status: http.StatusTooManyRequests},
+		{name: "public repository", status: http.StatusOK},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := isOutOfScopeDenied(test.status, []byte(test.body)); got != test.want {
+			if got := isOutOfScopeDenied(test.status); got != test.want {
 				t.Fatalf("isOutOfScopeDenied() = %t, want %t", got, test.want)
 			}
 		})
 	}
 }
 
-func TestPermissionDeniedDoesNotAcceptUnrelatedFailures(t *testing.T) {
-	if !permissionDenied([]byte("remote: Write access to repository not granted. HTTP 403")) {
-		t.Fatal("failed to recognize a GitHub authorization rejection")
+func TestWriteDenialRequiresGitHubSpecificResponse(t *testing.T) {
+	if !isGitHubPushDenial([]byte("remote: Permission to owner/repo.git denied to x-access-token.")) {
+		t.Fatal("failed to recognize a GitHub push rejection")
 	}
-	if permissionDenied([]byte("could not resolve host: api.github.com")) {
-		t.Fatal("treated a network failure as an authorization rejection")
+	for _, output := range []string{
+		"could not resolve host: api.github.com",
+		"fatal: permission denied opening local pack file",
+		"HTTP 403: API rate limit exceeded",
+	} {
+		if isGitHubPushDenial([]byte(output)) {
+			t.Fatalf("treated unrelated failure as GitHub push rejection: %q", output)
+		}
+	}
+	if !isGitHubIssueDenial([]byte("GraphQL: Resource not accessible by integration")) {
+		t.Fatal("failed to recognize a GitHub Issues permission rejection")
+	}
+	if isGitHubIssueDenial([]byte("HTTP 403: API rate limit exceeded")) {
+		t.Fatal("treated an API rate limit as an Issues permission rejection")
+	}
+}
+
+func TestSafeEnvironmentDropsInheritedGitHubAndTraceSettings(t *testing.T) {
+	for key, value := range map[string]string{
+		"GIT_CONFIG_PARAMETERS": "credential.helper=unsafe",
+		"GIT_TRACE_CURL":        "1",
+		"GIT_TRACE_REDACT":      "0",
+		"GIT_DIR":               "/wrong/repo/.git",
+		"GIT_WORK_TREE":         "/wrong/repo",
+		"GH_DEBUG":              "api",
+		"GH_TOKEN":              "inherited-token",
+	} {
+		t.Setenv(key, value)
+	}
+	got := strings.Join(safeEnvironment("/tmp/isolated-home"), "\n")
+	for key := range map[string]bool{
+		"GIT_CONFIG_PARAMETERS": true,
+		"GIT_TRACE_CURL":        true,
+		"GIT_TRACE_REDACT":      true,
+		"GIT_DIR":               true,
+		"GIT_WORK_TREE":         true,
+		"GH_DEBUG":              true,
+		"GH_TOKEN":              true,
+	} {
+		if strings.Contains(got, key+"=") {
+			t.Fatalf("safe environment retained %s", key)
+		}
+	}
+	if !strings.Contains(got, "HOME=/tmp/isolated-home") || !strings.Contains(got, "PATH=") {
+		t.Fatalf("safe environment omitted isolated home or executable path: %q", got)
+	}
+}
+
+func TestCommandFailureDoesNotExposeInheritedDummySecret(t *testing.T) {
+	dir := t.TempDir()
+	program := filepath.Join(dir, "noisy-command")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\nprintf '%s' \"$ORDIOR_DUMMY_SECRET\" >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(safeEnvironment(dir), "ORDIOR_DUMMY_SECRET=dummy-token-value")
+	err := runCommand(env, dir, program, "probe")
+	if err == nil || strings.Contains(err.Error(), "dummy-token-value") {
+		t.Fatalf("command error = %v, want a sanitized failure", err)
 	}
 }
 
