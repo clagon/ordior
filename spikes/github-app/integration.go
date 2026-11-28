@@ -34,13 +34,9 @@ func verifyWriteAccess(repo, token string) error {
 		return err
 	}
 	defer cleanup()
-	baseOutput, err := runGHCapture(ghEnv, workdir, "repo", "view", "--repo", repo, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name")
+	baseBranch, err := repositoryDefaultBranch(ghEnv, workdir, repo)
 	if err != nil {
 		return err
-	}
-	baseBranch := strings.TrimSpace(string(baseOutput))
-	if baseBranch == "" {
-		return errors.New("gh did not return the repository default branch")
 	}
 	issueTitle := "Ordior GitHub App verification " + branchSuffix(probe.branch)
 	issueOutput, err := runGHCapture(ghEnv, workdir, "issue", "create", "--repo", repo, "--title", issueTitle, "--body", "Created by the Ordior GitHub App authentication verification. Close after review.")
@@ -183,10 +179,7 @@ func isOutOfScopeDenied(status int) bool {
 }
 
 func runGit(env []string, dir string, args ...string) error {
-	if err := runCommand(env, dir, gitCommand, args...); err != nil {
-		return fmt.Errorf("git %s failed: %w", args[0], err)
-	}
-	return nil
+	return runCommand(env, dir, gitCommand, args...)
 }
 
 func expectGitDenied(env []string, dir string, args ...string) (bool, error) {
@@ -195,7 +188,7 @@ func expectGitDenied(env []string, dir string, args ...string) (bool, error) {
 		return false, nil
 	}
 	if !isGitHubPushDenial(stderr) {
-		return false, fmt.Errorf("git %s failed without confirming a GitHub authorization rejection (%s)", args[0], exitStatus(err))
+		return false, commandFailure("git", args[0], stderr, err)
 	}
 	return true, nil
 }
@@ -206,7 +199,7 @@ func runGHWriteDenied(env []string, dir string, args ...string) (bool, []byte, e
 		return false, stdout, nil
 	}
 	if !isGitHubIssueDenial(stderr) {
-		return false, nil, fmt.Errorf("gh %s failed without confirming a GitHub authorization rejection (%s)", args[0], exitStatus(err))
+		return false, nil, commandFailure("gh", args[0], stderr, err)
 	}
 	return true, nil, nil
 }
@@ -225,20 +218,58 @@ func runGHCapture(env []string, dir string, args ...string) ([]byte, error) {
 	return captureCommand(env, dir, ghCommand, args...)
 }
 
-func runCommand(env []string, dir, name string, args ...string) error {
-	_, _, err := captureCommandResult(env, dir, name, args...)
+func repositoryDefaultBranch(env []string, dir, repo string) (string, error) {
+	output, stderr, err := captureCommandResult(env, dir, ghCommand, "api", "repos/"+repo, "--jq", ".default_branch")
 	if err != nil {
-		return fmt.Errorf("%s %s failed (%s)", name, args[0], exitStatus(err))
+		return "", commandFailure("gh", "repository default-branch lookup", stderr, err)
+	}
+	branch := strings.TrimSpace(string(output))
+	if branch == "" {
+		return "", errors.New("gh api returned an empty repository default branch")
+	}
+	return branch, nil
+}
+
+func runCommand(env []string, dir, name string, args ...string) error {
+	_, stderr, err := captureCommandResult(env, dir, name, args...)
+	if err != nil {
+		return commandFailure(name, args[0], stderr, err)
 	}
 	return nil
 }
 
 func captureCommand(env []string, dir, name string, args ...string) ([]byte, error) {
-	stdout, _, err := captureCommandResult(env, dir, name, args...)
+	stdout, stderr, err := captureCommandResult(env, dir, name, args...)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s failed (%s)", name, args[0], exitStatus(err))
+		return nil, commandFailure(name, args[0], stderr, err)
 	}
 	return stdout, nil
+}
+
+func commandFailure(command, operation string, stderr []byte, err error) error {
+	return fmt.Errorf("%s %s failed (%s; category=%s)", filepath.Base(command), operation, exitStatus(err), classifyCommandFailure(stderr))
+}
+
+func classifyCommandFailure(stderr []byte) string {
+	message := strings.ToLower(string(stderr))
+	switch {
+	case strings.Contains(message, "rate limit") || strings.Contains(message, "secondary rate"):
+		return "rate_limited"
+	case strings.Contains(message, "timed out") || strings.Contains(message, "timeout") || strings.Contains(message, "context deadline exceeded"):
+		return "timeout"
+	case strings.Contains(message, "x509:") || strings.Contains(message, "tls:") || strings.Contains(message, "certificate"):
+		return "tls_or_certificate"
+	case strings.Contains(message, "http 401") || strings.Contains(message, "bad credentials") || strings.Contains(message, "authentication failed"):
+		return "authentication_denied"
+	case strings.Contains(message, "resource not accessible by integration") || strings.Contains(message, "http 403") || strings.Contains(message, "write access to repository not granted"):
+		return "authorization_denied"
+	case strings.Contains(message, "http 404") || strings.Contains(message, "not found"):
+		return "not_found"
+	case strings.Contains(message, "could not resolve host") || strings.Contains(message, "failed to connect") || strings.Contains(message, "connection refused") || strings.Contains(message, "network is unreachable") || strings.Contains(message, "connection reset"):
+		return "network_error"
+	default:
+		return "unknown"
+	}
 }
 
 func captureCommandResult(env []string, dir, name string, args ...string) ([]byte, []byte, error) {

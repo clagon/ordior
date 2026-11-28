@@ -304,6 +304,82 @@ func TestGitCredentialFillPassesRepositoryPathToHelper(t *testing.T) {
 	}
 }
 
+func TestRepositoryDefaultBranchUsesRESTAPI(t *testing.T) {
+	workdir := t.TempDir()
+	argumentPath := filepath.Join(workdir, "gh-arguments")
+	ghPath := filepath.Join(workdir, "gh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ORDIOR_TEST_GH_ARGUMENTS\"\nprintf 'trunk\\n'\n"
+	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousGH := ghCommand
+	ghCommand = ghPath
+	t.Cleanup(func() { ghCommand = previousGH })
+	env := append(safeEnvironment(workdir), "ORDIOR_TEST_GH_ARGUMENTS="+argumentPath)
+
+	branch, err := repositoryDefaultBranch(env, workdir, "owner/test-repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch != "trunk" {
+		t.Fatalf("repository default branch = %q, want trunk", branch)
+	}
+	arguments, err := os.ReadFile(argumentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "api\nrepos/owner/test-repo\n--jq\n.default_branch\n"
+	if string(arguments) != want {
+		t.Fatalf("gh arguments = %q, want %q", arguments, want)
+	}
+}
+
+func TestRepositoryDefaultBranchFailureIsSafeAndClassified(t *testing.T) {
+	workdir := t.TempDir()
+	ghPath := filepath.Join(workdir, "gh")
+	script := "#!/bin/sh\nprintf '%s\\n' 'gh: HTTP 403: Resource not accessible by integration dummy-sensitive-token' >&2\nexit 1\n"
+	if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousGH := ghCommand
+	ghCommand = ghPath
+	t.Cleanup(func() { ghCommand = previousGH })
+
+	_, err := repositoryDefaultBranch(safeEnvironment(workdir), workdir, "owner/test-repo")
+	if err == nil {
+		t.Fatal("accepted a failed REST API request")
+	}
+	if !strings.Contains(err.Error(), "exit status 1") || !strings.Contains(err.Error(), "category=authorization_denied") {
+		t.Fatalf("failure diagnostic = %q, want exit status and safe authorization category", err)
+	}
+	if strings.Contains(err.Error(), "dummy-sensitive-token") {
+		t.Fatalf("failure diagnostic exposed stderr: %q", err)
+	}
+}
+
+func TestClassifyCommandFailureCategories(t *testing.T) {
+	tests := []struct {
+		message string
+		want    string
+	}{
+		{message: "HTTP 401: Bad credentials", want: "authentication_denied"},
+		{message: "HTTP 403: Resource not accessible by integration", want: "authorization_denied"},
+		{message: "HTTP 404: Not Found", want: "not_found"},
+		{message: "API rate limit exceeded", want: "rate_limited"},
+		{message: "could not resolve host: api.github.com", want: "network_error"},
+		{message: "context deadline exceeded", want: "timeout"},
+		{message: "x509: certificate signed by unknown authority", want: "tls_or_certificate"},
+		{message: "unexpected command output", want: "unknown"},
+	}
+	for _, test := range tests {
+		t.Run(test.want, func(t *testing.T) {
+			if got := classifyCommandFailure([]byte(test.message)); got != test.want {
+				t.Fatalf("classifyCommandFailure() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestValidateOptionsRequiresScopeTarget(t *testing.T) {
 	valid := options{appID: 1, installationID: 2, repository: "owner/test-repo", privateKeyPath: "key.pem", mode: "write", requestTimeout: time.Second}
 	if err := validateOptions(valid); err != nil {

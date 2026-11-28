@@ -43,7 +43,9 @@ GO111MODULE=off go run . \
 
 App ID、Installation ID、repository 名、秘密鍵パスは例の値を実際の値に置き換える。private key や installation token をコマンド引数や環境変数として渡さない。プログラムが秘密鍵を読み、token を発行し、同一プロセス内で Git と `gh` に一時的に渡す。
 
-成功時は token の期限、権限、対象 repository、Git 操作の結果、Issue URL、Draft PR URL が表示される。token 自体は表示されない。
+成功時は token の期限、権限、対象 repository、Git 操作の結果、Issue URL、Draft PR URL が表示される。default branch は `gh api repos/OWNER/REPOSITORY --jq .default_branch` で取得する。token 自体は表示されない。
+
+Git/gh 操作が失敗した場合は、操作名・終了status・安全な分類（認証拒否、権限拒否、404、rate limit、network、timeout、TLS/certificate、unknown）を表示する。生のstderrやAPI応答本文は出力しない。`unknown` は原因を特定できなかった状態で、権限拒否の成功とは扱わない。
 
 ## 読み取り専用権限の拒否確認
 
@@ -94,6 +96,17 @@ GO111MODULE=off go run . \
 - Git clone/fetch/push、Issue 作成、Draft PR 作成の成否
 - Ctrl-C/期限切れを実測した場合の結果。実施しなければ未確認と記載
 - 制約、未実施項目、作成した検証 artifact の後片付け
+
+### 2026-11-28 作業者報告
+
+| モード | 実地検証結果 |
+| --- | --- |
+| write | installation token発行、Git clone/fetch/push は成功。旧 `gh repo view` はexit status 1となり、Issue/Draft PR作成には未到達。stderrや分類情報は記録されておらず、失敗原因は未特定。今回実装したREST API方式のdefault branch取得と、その後のIssue/Draft PR作成は未確認。 |
+| readonly | Git push拒否、`gh issue create`拒否ともに成功。 |
+| scope | 対象repositoryの読み取り成功、対象外repositoryはHTTP 404。 |
+| token revoke | 3モードすべて成功。 |
+
+実行環境のGo/Git/ghバージョン、OS/architecture、token期限、readonlyの拒否status、検証artifactの後片付け結果は未報告。秘密情報や実環境の識別子は記録しない。秘密鍵と実APIを使った再実行は行っていない。
 
 ## 公式資料
 
