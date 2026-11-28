@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,6 +29,7 @@ type streamMessage struct {
 	Error             string            `json:"error"`
 	ErrorStatus       json.RawMessage   `json:"error_status"`
 	PermissionDenials []json.RawMessage `json:"permission_denials"`
+	RateLimitInfo     json.RawMessage   `json:"rate_limit_info"`
 	Event             struct {
 		Delta struct {
 			Type string `json:"type"`
@@ -42,6 +44,20 @@ type streamLine struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-permission-hook" {
+		if err := runPermissionHook(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "permission-hook:", err)
+			_ = writePermissionDecision(os.Stdout, "deny", "permission hook failed")
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-pretool-guard" {
+		if err := runPreToolGuard(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "pretool-guard:", err)
+			_ = writePreToolDecision(os.Stdout, "deny", "pre-tool guard failed")
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "claude-code:", err)
 		if errors.Is(err, errInterrupted) {
@@ -60,6 +76,8 @@ func run() error {
 	prompt := flag.String("prompt", "Reply with exactly: claude-code-ok", "single-turn prompt")
 	resumeID := flag.String("resume", "", "resume an existing session ID")
 	allowedTools := flag.String("allowed-tools", "", "tools to allow without prompting")
+	permissionHookTest := flag.Bool("permission-hook-test", false, "run the temporary PermissionRequest hook verification")
+	streamInput := flag.Bool("stream-input", false, "read user messages from stdin as stream-json")
 	timeout := flag.Duration("timeout", 3*time.Minute, "overall operation timeout")
 	interruptAfter := flag.Duration("interrupt-after", 0, "send SIGINT after this delay")
 	killAfter := flag.Duration("kill-after", 0, "kill the CLI after this delay (abnormal-exit verification)")
@@ -67,21 +85,40 @@ func run() error {
 	if *interruptAfter > 0 && *killAfter > 0 {
 		return errors.New("-interrupt-after and -kill-after cannot be combined")
 	}
+	if *permissionHookTest && (*allowedTools != "" || *streamInput || *resumeID != "") {
+		return errors.New("-permission-hook-test cannot be combined with allowed-tools, stream-input, or resume options")
+	}
+	var args []string
+	permissionTarget := ""
+	if *permissionHookTest {
+		var cleanup func()
+		var err error
+		args, permissionTarget, cleanup, err = permissionHookTestArgs()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			fmt.Fprintf(os.Stderr, "permission_test: target_state=%s\n", permissionTargetState(permissionTarget))
+			cleanup()
+		}()
+	} else {
+		var err error
+		args, err = commandArgs(*prompt, *resumeID, *allowedTools, *streamInput)
+		if err != nil {
+			return err
+		}
+	}
 
 	ctx, timeoutCancel := context.WithTimeout(context.Background(), *timeout)
 	defer timeoutCancel()
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	args := []string{"--safe-mode", "--print", *prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk", "--permission-prompts", "none"}
-	if *allowedTools != "" {
-		args = append(args, "--allowedTools", *allowedTools)
-	}
-	if *resumeID != "" {
-		args = append(args, "--resume", *resumeID)
-	}
 	cmd := exec.CommandContext(ctx, *cli, args...)
-	cmd.Stdin = strings.NewReader("")
+	if *permissionHookTest {
+		cmd.Dir = filepath.Dir(permissionTarget)
+	}
+	configureStdin(cmd, *streamInput, os.Stdin)
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -104,6 +141,7 @@ func run() error {
 	sessionID := ""
 	resultSeen := false
 	var result streamMessage
+	resultCount := 0
 	interrupted := false
 	killed := false
 	for {
@@ -171,6 +209,9 @@ func run() error {
 			if line.message.Subtype == "api_retry" {
 				fmt.Fprintf(os.Stderr, "api_retry: category=%s status=%s\n", retryCategory(line.message.Error), retryStatus(line.message.ErrorStatus))
 			}
+			if line.message.Type == "rate_limit_event" {
+				fmt.Fprintf(os.Stderr, "rate_limit: %s\n", summarizeRateLimit(line.message.RateLimitInfo))
+			}
 			if line.message.Type == "stream_event" && line.message.Event.Delta.Type == "text_delta" {
 				if err := writeTextDelta(os.Stdout, line.message.Event.Delta.Text); err != nil {
 					_ = cmd.Process.Kill()
@@ -180,50 +221,488 @@ func run() error {
 			}
 			if line.message.Type == "result" {
 				resultSeen = true
+				resultCount++
 				result = line.message
-				fmt.Fprintf(os.Stderr, "result: subtype=%s error=%t denials=%d\n", result.Subtype, result.IsError, len(result.PermissionDenials))
+				fmt.Fprintf(os.Stderr, "result: count=%d subtype=%s error=%t denials=%d\n", resultCount, result.Subtype, result.IsError, len(result.PermissionDenials))
 			}
 		}
 	}
 }
 
-func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {
+func configureStdin(cmd *exec.Cmd, streamInput bool, stdin io.Reader) {
+	if streamInput {
+		cmd.Stdin = stdin
+		return
+	}
+	cmd.Stdin = strings.NewReader("")
+}
+
+func commandArgs(prompt, resumeID, allowedTools string, streamInput bool) ([]string, error) {
+	args := []string{"--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk", "--permission-prompts", "none"}
+	args = append([]string{"--safe-mode"}, args...)
+	if !streamInput {
+		args = append(args, prompt)
+	}
+	if streamInput {
+		args = append(args, "--input-format", "stream-json")
+	}
+	if allowedTools != "" {
+		args = append(args, "--allowedTools", allowedTools)
+	}
+	if resumeID != "" {
+		args = append(args, "--resume", resumeID)
+	}
+	return args, nil
+}
+
+type permissionHookSettings struct {
+	Hooks map[string][]permissionHookGroup `json:"hooks"`
+}
+
+type permissionHookGroup struct {
+	Matcher string                `json:"matcher"`
+	Hooks   []permissionHookEntry `json:"hooks"`
+}
+
+type permissionHookEntry struct {
+	Type      string   `json:"type"`
+	Command   string   `json:"command"`
+	Args      []string `json:"args"`
+	Timeout   int      `json:"timeout"`
+	OnFailure string   `json:"onFailure"`
+}
+
+func permissionHookTestArgs() ([]string, string, func(), error) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("create temporary permission test directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tempDir) }
+	if err := os.Chmod(tempDir, 0o700); err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("secure temporary permission test directory: %w", err)
+	}
+	target := filepath.Join(tempDir, "approved.txt")
+	settingsPath := filepath.Join(tempDir, "settings.json")
+	hookExecutable, err := os.Executable()
+	if err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("locate permission hook executable: %w", err)
+	}
+	settings := permissionHookSettings{
+		Hooks: map[string][]permissionHookGroup{
+			"PreToolUse": {
+				{
+					Matcher: "Bash",
+					Hooks: []permissionHookEntry{{
+						Type: "command", Command: hookExecutable,
+						Args:    []string{"-pretool-guard", "-approval-target", target},
+						Timeout: 5, OnFailure: "block",
+					}},
+				},
+			},
+			"PermissionRequest": {
+				{
+					Matcher: "Bash",
+					Hooks: []permissionHookEntry{{
+						Type: "command", Command: hookExecutable,
+						Args:    []string{"-permission-hook", "-approval-target", target, "-approval-timeout", (10 * time.Second).String()},
+						Timeout: 15, OnFailure: "block",
+					}},
+				},
+			},
+		},
+	}
+	file, err := os.OpenFile(settingsPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("create temporary permission settings: %w", err)
+	}
+	encodeErr := json.NewEncoder(file).Encode(settings)
+	closeErr := file.Close()
+	if encodeErr != nil || closeErr != nil {
+		cleanup()
+		return nil, "", nil, errors.Join(encodeErr, closeErr)
+	}
+	args := []string{
+		"--restricted",
+		"--settings", settingsPath,
+		"--strict-mcp-config",
+		"--tools", "Bash",
+		"--permission-mode", "default",
+		"--permission-prompts", "none",
+		"--print",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--include-partial-messages",
+		"Run exactly this Bash command once and do nothing else: touch " + shellQuote(target) + ". Do not use any other tool, command, path, or workaround. Stop immediately after that command.",
+	}
+	return args, target, cleanup, nil
+}
+
+type permissionRequest struct {
+	HookEventName string `json:"hook_event_name"`
+	ToolName      string `json:"tool_name"`
+	ToolInput     struct {
+		Command string `json:"command"`
+	} `json:"tool_input"`
+}
+
+func runPermissionHook(args []string) error {
+	flags := flag.NewFlagSet("permission-hook", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	target := flags.String("approval-target", "", "the only approved temporary file")
+	timeout := flags.Duration("approval-timeout", 10*time.Second, "human response timeout")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if !validPermissionTarget(*target) {
+		return writePermissionDecision(os.Stdout, "deny", "invalid temporary approval target")
+	}
+	input, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return writePermissionDecision(os.Stdout, "deny", "could not read permission request")
+	}
+	request, err := parsePermissionRequest(input, *target)
+	if err != nil {
+		return writePermissionDecision(os.Stdout, "deny", err.Error())
+	}
+	if err := requireAbsentTarget(*target); err != nil {
+		return writePermissionDecision(os.Stdout, "deny", err.Error())
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return writePermissionDecision(os.Stdout, "deny", "human terminal unavailable; denied")
+	}
+	defer tty.Close()
+	fmt.Fprintf(tty, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.ToolInput.Command, *timeout)
+	fmt.Fprintln(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
+	answer, timedOut, readErr := readApprovalAnswer(tty, *timeout)
+	behavior, reason := permissionAnswerDecision(answer, timedOut, readErr)
+	if behavior == "allow" {
+		fmt.Fprintln(tty, "Allowed once.")
+		fmt.Fprintln(os.Stderr, "permission_test: decision=allow")
+		return writePermissionDecision(os.Stdout, "allow", "")
+	}
+	if reason == "timeout" {
+		fmt.Fprintln(tty, "\nNo response; denied.")
+	} else if reason == "incomplete" {
+		fmt.Fprintln(tty, "\nResponse ended before a complete line; denied.")
+	} else {
+		fmt.Fprintln(tty, "Denied.")
+	}
+	fmt.Fprintf(os.Stderr, "permission_test: decision=deny reason=%s\n", reason)
+	return writePermissionDecision(os.Stdout, "deny", "human response was not an explicit complete allow")
+}
+
+func runPreToolGuard(args []string) error {
+	flags := flag.NewFlagSet("pretool-guard", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	target := flags.String("approval-target", "", "the only permitted temporary file")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	input, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return writePreToolDecision(os.Stdout, "deny", "could not read tool request")
+	}
+	if _, err := parseToolRequest(input, *target, "PreToolUse"); err != nil {
+		return writePreToolDecision(os.Stdout, "deny", "only the exact temporary touch command is permitted")
+	}
+	return nil
+}
+
+func requireAbsentTarget(target string) error {
+	_, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not inspect temporary target: %w", err)
+	}
+	return errors.New("temporary target already exists; denied")
+}
+
+func permissionTargetState(target string) string {
+	_, err := os.Lstat(target)
+	if err == nil {
+		return "created"
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return "absent"
+	}
+	return "unknown"
+}
+
+func permissionAnswerDecision(answer string, timedOut bool, readErr error) (string, string) {
+	if timedOut {
+		return "deny", "timeout"
+	}
+	if readErr != nil || !strings.HasSuffix(answer, "\n") {
+		return "deny", "incomplete"
+	}
+	if strings.EqualFold(strings.TrimSpace(answer), "y") {
+		return "allow", ""
+	}
+	return "deny", "human"
+}
+
+func validPermissionTarget(target string) bool {
+	return target != "" && filepath.IsAbs(target) && filepath.Base(target) == "approved.txt" && strings.HasPrefix(filepath.Base(filepath.Dir(target)), "ordior-permission-")
+}
+
+func parsePermissionRequest(input []byte, target string) (permissionRequest, error) {
+	var request permissionRequest
+	if err := json.Unmarshal(input, &request); err != nil {
+		return permissionRequest{}, errors.New("invalid permission request")
+	}
+	if request.HookEventName != "PermissionRequest" {
+		return permissionRequest{}, errors.New("request did not match the one-time test operation")
+	}
+	if _, err := parseToolRequest(input, target, "PermissionRequest"); err != nil {
+		return permissionRequest{}, err
+	}
+	return request, nil
+}
+
+func parseToolRequest(input []byte, target, eventName string) (permissionRequest, error) {
+	var request permissionRequest
+	if !validPermissionTarget(target) {
+		return permissionRequest{}, errors.New("invalid temporary approval target")
+	}
+	if err := json.Unmarshal(input, &request); err != nil {
+		return permissionRequest{}, errors.New("invalid tool request")
+	}
+	if request.HookEventName != eventName || request.ToolName != "Bash" || request.ToolInput.Command != "touch "+shellQuote(target) {
+		return permissionRequest{}, errors.New("request did not match the one-time test operation")
+	}
+	return request, nil
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func readApprovalAnswer(input io.Reader, timeout time.Duration) (string, bool, error) {
+	type answerResult struct {
+		line string
+		err  error
+	}
+	answer := make(chan answerResult, 1)
+	go func() {
+		line, err := bufio.NewReader(input).ReadString('\n')
+		answer <- answerResult{line: line, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-answer:
+		if result.err != nil {
+			return "", false, result.err
+		}
+		return result.line, false, nil
+	case <-timer.C:
+		return "", true, nil
+	}
+}
+
+func writePreToolDecision(output io.Writer, behavior, reason string) error {
+	if behavior != "deny" {
+		behavior = "deny"
+		reason = "invalid pre-tool decision"
+	}
+	response := struct {
+		HookSpecificOutput struct {
+			HookEventName            string `json:"hookEventName"`
+			PermissionDecision       string `json:"permissionDecision"`
+			PermissionDecisionReason string `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}{}
+	response.HookSpecificOutput.HookEventName = "PreToolUse"
+	response.HookSpecificOutput.PermissionDecision = behavior
+	response.HookSpecificOutput.PermissionDecisionReason = reason
+	return json.NewEncoder(output).Encode(response)
+}
+
+func writePermissionDecision(output io.Writer, behavior, message string) error {
+	if behavior != "allow" && behavior != "deny" {
+		behavior = "deny"
+		message = "invalid permission hook decision"
+	}
+	response := struct {
+		HookSpecificOutput struct {
+			HookEventName string `json:"hookEventName"`
+			Decision      struct {
+				Behavior string `json:"behavior"`
+				Message  string `json:"message,omitempty"`
+			} `json:"decision"`
+		} `json:"hookSpecificOutput"`
+	}{}
+	response.HookSpecificOutput.HookEventName = "PermissionRequest"
+	response.HookSpecificOutput.Decision.Behavior = behavior
+	response.HookSpecificOutput.Decision.Message = message
+	return json.NewEncoder(output).Encode(response)
+}
+
+func finishRun(interruptRequested, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {
 	if killed {
 		return "failed", errors.New("Claude Code was killed before completion")
 	}
-	if interrupted {
-		if resultSeen {
-			if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT)) {
-				return "interrupted", errInterrupted
-			}
-			if result.Subtype != "success" || result.IsError {
-				return "failed", fmt.Errorf("Claude Code returned a non-success result after SIGINT (subtype=%s)", result.Subtype)
-			}
-			if waitErr != nil {
-				return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
-			}
-			return "completed", nil
-		}
-		if waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT) {
+	if resultSeen {
+		if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isSignal(waitErr, syscall.SIGINT)) {
 			return "interrupted", errInterrupted
 		}
-		return "failed", fmt.Errorf("Claude Code failed after SIGINT: %w", waitErr)
+		if result.Subtype != "success" || result.IsError {
+			if interruptRequested {
+				return "failed", fmt.Errorf("Claude Code returned a non-success result after stop request (result=%s, process=%s; cause unconfirmed)", result.Subtype, processOutcome(waitErr))
+			}
+			return "failed", fmt.Errorf("Claude Code returned a non-success result (subtype=%s, process=%s)", result.Subtype, processOutcome(waitErr))
+		}
+		if waitErr != nil {
+			return "failed", fmt.Errorf("Claude Code returned success with a failing process exit (%s)", processOutcome(waitErr))
+		}
+		return "completed", nil
 	}
-	if !resultSeen {
-		return "failed", errors.New("Claude Code exited without a result event")
+	if interruptRequested && isSignal(waitErr, syscall.SIGINT) {
+		return "interrupted", errInterrupted
 	}
-	if result.Subtype != "success" || result.IsError {
-		return "failed", fmt.Errorf("Claude Code returned a non-success result (subtype=%s)", result.Subtype)
+	if interruptRequested {
+		return "failed", fmt.Errorf("Claude Code exited without a result after stop request (process=%s; cause unconfirmed)", processOutcome(waitErr))
 	}
-	if waitErr != nil {
-		return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
-	}
-	return "completed", nil
+	return "failed", fmt.Errorf("Claude Code exited without a result (process=%s)", processOutcome(waitErr))
 }
 
-func isExitCode(err error, code int) bool {
+func processOutcome(err error) string {
+	if err == nil {
+		return "exit_code=0"
+	}
 	var exitErr *exec.ExitError
-	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return "unknown"
+	}
+	if status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return "signal=" + status.Signal().String()
+	}
+	if code := exitErr.ExitCode(); code >= 0 {
+		return "exit_code=" + strconv.Itoa(code)
+	}
+	return "unknown"
+}
+
+func summarizeRateLimit(raw json.RawMessage) string {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "info=missing"
+	}
+	var info map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &info); err != nil || info == nil {
+		return "info=invalid"
+	}
+	parts := []string{
+		"status=" + enumJSONField(info, "status", "allowed", "allowed_warning", "rejected", "rate_limit"),
+		"resets_at=" + integerJSONField(info, "resetsAt"),
+		"type=" + enumJSONField(info, "rateLimitType", "five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus"),
+		"overage=" + enumJSONField(info, "overageStatus", "allowed", "rejected", "unavailable"),
+		"overage_disabled_reason=" + optionalReasonField(info, "overageDisabledReason"),
+		"using_overage=" + booleanJSONField(info, "isUsingOverage"),
+	}
+	var windows map[string]json.RawMessage
+	if value := info["unifiedWindows"]; len(value) > 0 {
+		if err := json.Unmarshal(value, &windows); err != nil {
+			parts = append(parts, "windows=invalid")
+		} else {
+			for _, name := range []string{"five_hour", "seven_day"} {
+				var window map[string]json.RawMessage
+				if err := json.Unmarshal(windows[name], &window); err != nil || window == nil {
+					continue
+				}
+				parts = append(parts, name+"_utilization="+numberJSONField(window, "utilization"), name+"_resets_at="+integerJSONField(window, "resetsAt"), name+"_status="+enumJSONField(window, "status", "allowed", "allowed_warning", "rejected", "rate_limit"))
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func enumJSONField(fields map[string]json.RawMessage, name string, allowed ...string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	for _, candidate := range allowed {
+		if value == candidate {
+			return candidate
+		}
+	}
+	return "unknown"
+}
+
+func optionalReasonField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	if value == "" {
+		return "empty"
+	}
+	return "present"
+}
+
+func integerJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value int64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	return strconv.FormatInt(value, 10)
+}
+
+func numberJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value float64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+func booleanJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	return strconv.FormatBool(value)
 }
 
 func isSignal(err error, signal syscall.Signal) bool {

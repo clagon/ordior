@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,9 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestReadStreamCapturesSessionAndResult(t *testing.T) {
@@ -68,6 +71,457 @@ func TestReadStreamCapturesRetryCategoryAndStatus(t *testing.T) {
 	if retryCategory(line.message.Error) != "rate_limit" || retryStatus(line.message.ErrorStatus) != "429" {
 		t.Fatalf("retry event = %#v", line.message)
 	}
+	if terminal := <-lines; !errors.Is(terminal.err, io.EOF) {
+		t.Fatalf("terminal error = %v, want EOF", terminal.err)
+	}
+}
+
+func TestReadStreamCapturesObservedRateLimitShapeWithoutLeakingUnknownValues(t *testing.T) {
+	input := `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795867200,"rateLimitType":"five_hour","overageStatus":"allowed","overageDisabledReason":null,"isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1795867200,"status":"allowed"},"seven_day":{"utilization":0.21,"status":"allowed"}},"futureField":"ignored"}}`
+	lines := make(chan streamLine)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		readStream(ctx, strings.NewReader(input), lines)
+	}()
+	line := <-lines
+	if line.err != nil {
+		t.Fatalf("line error = %v", line.err)
+	}
+	want := "status=allowed resets_at=1795867200 type=five_hour overage=allowed overage_disabled_reason=null using_overage=false five_hour_utilization=0.42 five_hour_resets_at=1795867200 five_hour_status=allowed seven_day_utilization=0.21 seven_day_resets_at=missing seven_day_status=allowed"
+	if got := summarizeRateLimit(line.message.RateLimitInfo); got != want {
+		t.Fatalf("rate limit summary = %q, want %q", got, want)
+	}
+	last := <-lines
+	if !errors.Is(last.err, io.EOF) {
+		t.Fatalf("terminal error = %v, want EOF", last.err)
+	}
+	<-done
+}
+
+func TestSummarizeRateLimitHandlesMissingAndUnknownShapes(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		data string
+		want string
+	}{
+		{name: "missing", want: "info=missing"},
+		{name: "null", data: `null`, want: "info=missing"},
+		{name: "unexpected shape", data: `[]`, want: "info=invalid"},
+		{name: "malformed JSON", data: `{`, want: "info=invalid"},
+		{name: "unknown fields", data: `{"newField":"value","unifiedWindows":{"monthly":{"utilization":1}}}`, want: "status=missing resets_at=missing type=missing overage=missing overage_disabled_reason=missing using_overage=missing"},
+		{name: "unknown enum is not echoed", data: `{"status":"attacker-controlled value"}`, want: "status=unknown resets_at=missing type=missing overage=missing overage_disabled_reason=missing using_overage=missing"},
+		{name: "invalid field types", data: `{"status":{},"resetsAt":"1795867200","rateLimitType":42,"overageStatus":false,"overageDisabledReason":7,"isUsingOverage":"false","unifiedWindows":false}`, want: "status=invalid resets_at=invalid type=invalid overage=invalid overage_disabled_reason=invalid using_overage=invalid windows=invalid"},
+		{name: "null and numeric types", data: `{"status":null,"resetsAt":null,"rateLimitType":null,"overageStatus":null,"overageDisabledReason":null,"isUsingOverage":null,"unifiedWindows":{"five_hour":{"utilization":"0.42","resetsAt":1.5,"status":"future"}}}`, want: "status=null resets_at=null type=null overage=null overage_disabled_reason=null using_overage=null five_hour_utilization=invalid five_hour_resets_at=invalid five_hour_status=unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := summarizeRateLimit(json.RawMessage(test.data)); got != test.want {
+				t.Fatalf("summarizeRateLimit() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCommandArgsSelectSafeDenyMode(t *testing.T) {
+	defaultArgs, err := commandArgs("prompt", "", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsArg(defaultArgs, "--safe-mode") || !containsArg(defaultArgs, "--permission-prompts") || !containsArg(defaultArgs, "none") {
+		t.Fatalf("default args do not retain safe deny mode: %v", defaultArgs)
+	}
+	streamArgs, err := commandArgs("must-not-be-positional", "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsArg(streamArgs, "must-not-be-positional") || !containsArg(streamArgs, "--input-format") || !containsArg(streamArgs, "stream-json") {
+		t.Fatalf("stream input args = %v", streamArgs)
+	}
+}
+
+func TestConfigureStdinForwardsOnlyInStreamMode(t *testing.T) {
+	input := bytes.NewBufferString(`{"type":"user"}`)
+	command := exec.Command("fake-claude")
+	configureStdin(command, true, input)
+	if command.Stdin != input {
+		t.Fatal("stream input was not forwarded to Claude Code")
+	}
+	configureStdin(command, false, input)
+	if command.Stdin == input {
+		t.Fatal("default mode unexpectedly forwards user stdin")
+	}
+}
+
+func TestPermissionHookAcceptsOnlyExactTemporaryTouchRequest(t *testing.T) {
+	target := filepath.Join(os.TempDir(), "ordior-permission-test's", "approved.txt")
+	command := "touch " + shellQuote(target)
+	commandJSON, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":` + string(commandJSON) + `}}`
+	request, err := parsePermissionRequest([]byte(valid), target)
+	if err != nil || request.ToolInput.Command != command {
+		t.Fatalf("parsePermissionRequest() = (%#v, %v), want exact test request", request, err)
+	}
+	for _, test := range []struct {
+		name   string
+		input  string
+		target string
+	}{
+		{name: "wrong event", input: strings.Replace(valid, "PermissionRequest", "PreToolUse", 1), target: target},
+		{name: "wrong tool", input: strings.Replace(valid, `"Bash"`, `"Write"`, 1), target: target},
+		{name: "extra command", input: strings.Replace(valid, commandJSONString(t, command), commandJSONString(t, command+" && whoami"), 1), target: target},
+		{name: "different target", input: valid, target: filepath.Join(os.TempDir(), "ordior-permission-other", "approved.txt")},
+		{name: "malformed input", input: `{`, target: target},
+		{name: "outside temporary test directory", input: valid, target: filepath.Join(t.TempDir(), "approved.txt")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := parsePermissionRequest([]byte(test.input), test.target); err == nil {
+				t.Fatal("untrusted permission request was accepted")
+			}
+		})
+	}
+}
+
+func commandJSONString(t *testing.T, command string) string {
+	t.Helper()
+	encoded, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func TestPermissionHookDecisionOutputIsOneTimeAllowOrDeny(t *testing.T) {
+	for _, behavior := range []string{"allow", "deny"} {
+		t.Run(behavior, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := writePermissionDecision(&output, behavior, "test response"); err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				HookSpecificOutput struct {
+					HookEventName string `json:"hookEventName"`
+					Decision      struct {
+						Behavior string `json:"behavior"`
+						Message  string `json:"message"`
+					} `json:"decision"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal(output.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.HookSpecificOutput.HookEventName != "PermissionRequest" || response.HookSpecificOutput.Decision.Behavior != behavior {
+				t.Fatalf("permission response = %s", output.String())
+			}
+		})
+	}
+	var output bytes.Buffer
+	if err := writePermissionDecision(&output, "unexpected", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"behavior":"deny"`) {
+		t.Fatalf("invalid behavior did not fail closed: %s", output.String())
+	}
+}
+
+func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		input    string
+		timeout  time.Duration
+		wantText string
+		wantWait bool
+	}{
+		{name: "allow", input: "y\n", timeout: time.Second, wantText: "y\n"},
+		{name: "deny", input: "n\n", timeout: time.Second, wantText: "n\n"},
+		{name: "unexpected input", input: "always\n", timeout: time.Second, wantText: "always\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			answer, timedOut, err := readApprovalAnswer(strings.NewReader(test.input), test.timeout)
+			if answer != test.wantText || timedOut != test.wantWait || err != nil {
+				t.Fatalf("readApprovalAnswer() = (%q, %t, %v)", answer, timedOut, err)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name  string
+		input string
+	}{
+		{name: "partial allow at EOF", input: "y"},
+		{name: "empty EOF"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			answer, timedOut, err := readApprovalAnswer(strings.NewReader(test.input), time.Second)
+			if answer != "" || timedOut || !errors.Is(err, io.EOF) {
+				t.Fatalf("incomplete answer = (%q, %t, %v), want EOF denial", answer, timedOut, err)
+			}
+			if behavior, _ := permissionAnswerDecision(answer, timedOut, err); behavior != "deny" {
+				t.Fatalf("incomplete answer decision = %q, want deny", behavior)
+			}
+		})
+	}
+	answer, timedOut, err := readApprovalAnswer(errorReader{}, time.Second)
+	if answer != "" || timedOut || err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("read failure = (%q, %t, %v), want a non-EOF error", answer, timedOut, err)
+	}
+	answer, timedOut, err = readApprovalAnswer(partialErrorReader{}, time.Second)
+	behavior, reason := permissionAnswerDecision(answer, timedOut, err)
+	if answer != "" || timedOut || err == nil || behavior != "deny" || reason != "incomplete" {
+		t.Fatalf("partial read failure = (%q, %t, %v), want deny", answer, timedOut, err)
+	}
+	reader, writer := io.Pipe()
+	answer, timedOut, err = readApprovalAnswer(reader, time.Millisecond)
+	_ = reader.Close()
+	_ = writer.Close()
+	if answer != "" || !timedOut || err != nil {
+		t.Fatalf("no response = (%q, %t, %v), want timeout", answer, timedOut, err)
+	}
+	if behavior, reason := permissionAnswerDecision(answer, timedOut, err); behavior != "deny" || reason != "timeout" {
+		t.Fatalf("no response decision = (%q, %q), want deny/timeout", behavior, reason)
+	}
+	for _, test := range []struct {
+		answer string
+		want   string
+	}{
+		{answer: "y\n", want: "allow"},
+		{answer: "Y\n", want: "allow"},
+		{answer: "n\n", want: "deny"},
+		{answer: "always\n", want: "deny"},
+		{answer: "y", want: "deny"},
+	} {
+		if got, _ := permissionAnswerDecision(test.answer, false, nil); got != test.want {
+			t.Errorf("permissionAnswerDecision(%q) = %q, want %q", test.answer, got, test.want)
+		}
+	}
+}
+
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+type partialErrorReader struct{}
+
+func (partialErrorReader) Read(output []byte) (int, error) {
+	return copy(output, "y"), errors.New("disconnected")
+}
+
+func TestPreToolGuardAllowsOnlyExactTemporaryTouch(t *testing.T) {
+	target := filepath.Join(os.TempDir(), "ordior-permission-test", "approved.txt")
+	valid := `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":` + commandJSONString(t, "touch "+shellQuote(target)) + `}}`
+	if _, err := parseToolRequest([]byte(valid), target, "PreToolUse"); err != nil {
+		t.Fatalf("exact pre-tool request rejected: %v", err)
+	}
+	for _, input := range []string{
+		strings.Replace(valid, "PreToolUse", "PermissionRequest", 1),
+		strings.Replace(valid, commandJSONString(t, "touch "+shellQuote(target)), commandJSONString(t, "touch "+shellQuote(target)+"; id"), 1),
+		strings.Replace(valid, `"Bash"`, `"Read"`, 1),
+		`{`,
+	} {
+		var output bytes.Buffer
+		if _, err := parseToolRequest([]byte(input), target, "PreToolUse"); err == nil {
+			t.Fatalf("unexpected pre-tool request accepted: %s", input)
+		}
+		if err := writePreToolDecision(&output, "deny", "blocked"); err != nil || !strings.Contains(output.String(), `"permissionDecision":"deny"`) {
+			t.Fatalf("pre-tool deny response = %q (%v)", output.String(), err)
+		}
+	}
+}
+
+func TestPermissionTargetStateIsCheckedBeforeAndAfterApproval(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-review-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+	target := filepath.Join(tempDir, "approved.txt")
+	if permissionTargetState(target) != "absent" {
+		t.Fatalf("initial target state = %q, want absent", permissionTargetState(target))
+	}
+	if err := requireAbsentTarget(target); err != nil {
+		t.Fatalf("absent target rejected: %v", err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if permissionTargetState(target) != "created" {
+		t.Fatalf("final target state = %q, want created", permissionTargetState(target))
+	}
+	if err := requireAbsentTarget(target); err == nil {
+		t.Fatal("existing target passed the pre-approval absence check")
+	}
+}
+
+func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
+	args, target, cleanup, err := permissionHookTestArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := ""
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--settings" {
+			settingsPath = args[i+1]
+		}
+	}
+	if settingsPath == "" || !validPermissionTarget(target) {
+		cleanup()
+		t.Fatalf("temporary settings/target missing: %v, %q", args, target)
+	}
+	settingsBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	var settings permissionHookSettings
+	if err := json.Unmarshal(settingsBytes, &settings); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	entry := settings.Hooks["PermissionRequest"][0].Hooks[0]
+	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) {
+		cleanup()
+		t.Fatalf("temporary PermissionRequest hook = %#v", entry)
+	}
+	preTool := settings.Hooks["PreToolUse"][0].Hooks[0]
+	if preTool.Type != "command" || preTool.Timeout != 5 || preTool.OnFailure != "block" || !containsArg(preTool.Args, target) {
+		cleanup()
+		t.Fatalf("temporary PreToolUse guard = %#v", preTool)
+	}
+	for _, expected := range []string{"--restricted", "--settings", settingsPath, "--strict-mcp-config", "--tools", "Bash", "--permission-mode", "default", "--permission-prompts", "none"} {
+		if !containsArg(args, expected) {
+			cleanup()
+			t.Fatalf("restricted CLI args missing %q: %v", expected, args)
+		}
+	}
+	if containsArg(args, "--safe-mode") {
+		cleanup()
+		t.Fatalf("permission hook test unexpectedly uses safe-mode: %v", args)
+	}
+	cleanup()
+	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary settings remain after cleanup: %v", err)
+	}
+}
+
+func TestStreamInputPassesTwoTurnsThroughOneProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell fake CLI")
+	}
+	fakeCLI := filepath.Join(t.TempDir(), "fake-claude")
+	script := `#!/bin/sh
+while IFS= read -r message; do
+  printf '%s\n' '{"type":"result","subtype":"success","result":"turn-complete","is_error":false}'
+done
+`
+	if err := os.WriteFile(fakeCLI, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args, err := commandArgs("unused", "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(fakeCLI, args...)
+	inputReader, inputWriter := io.Pipe()
+	configureStdin(command, true, inputReader)
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(stdout)
+	for turn := 1; turn <= 2; turn++ {
+		message := `{"type":"user","message":{"role":"user","content":"turn"},"parent_tool_use_id":null}` + "\n"
+		if _, err := io.WriteString(inputWriter, message); err != nil {
+			t.Fatal(err)
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("turn %d result read: %v", turn, err)
+		}
+		var result streamMessage
+		if err := json.Unmarshal([]byte(line), &result); err != nil || result.Type != "result" || result.Subtype != "success" {
+			t.Fatalf("turn %d result = %q (%v)", turn, line, err)
+		}
+	}
+	if err := inputWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Wait(); err != nil {
+		t.Fatalf("fake CLI wait: %v", err)
+	}
+}
+
+func containsArg(args []string, expected string) bool {
+	for _, arg := range args {
+		if arg == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func TestReadStreamKeepsEveryResultAndUsesFinalResult(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		payloads  []string
+		wantState string
+	}{
+		{
+			name: "later success follows earlier error",
+			payloads: []string{
+				`{"type":"result","subtype":"error_during_execution","is_error":true}`,
+				`{"type":"result","subtype":"success","is_error":false}`,
+			},
+			wantState: "completed",
+		},
+		{
+			name: "later background failure follows earlier success",
+			payloads: []string{
+				`{"type":"result","subtype":"success","is_error":false}`,
+				`{"type":"result","subtype":"error_during_execution","is_error":true}`,
+			},
+			wantState: "failed",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := strings.Join(test.payloads, "\n")
+			lines := make(chan streamLine)
+			go readStream(context.Background(), strings.NewReader(input), lines)
+			var results []streamMessage
+			for {
+				line := <-lines
+				if line.err != nil {
+					if !errors.Is(line.err, io.EOF) {
+						t.Fatalf("stream error = %v", line.err)
+					}
+					break
+				}
+				if line.message.Type == "result" {
+					results = append(results, line.message)
+				}
+			}
+			if len(results) != 2 {
+				t.Fatalf("result count = %d, want 2", len(results))
+			}
+			state, _ := finishRun(false, false, true, results[len(results)-1], nil)
+			if state != test.wantState {
+				t.Fatalf("final result classification = %q, want %q", state, test.wantState)
+			}
+		})
+	}
+
+	args, err := commandArgs("must-not-be-positional", "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsArg(args, "must-not-be-positional") || !containsArg(args, "--input-format") || !containsArg(args, "stream-json") {
+		t.Fatalf("stream input args = %v", args)
+	}
 }
 
 func TestReadStreamCapturesTextDeltaVerbatim(t *testing.T) {
@@ -80,6 +534,9 @@ func TestReadStreamCapturesTextDeltaVerbatim(t *testing.T) {
 	}
 	if line.message.Type != "stream_event" || line.message.Event.Delta.Type != "text_delta" || line.message.Event.Delta.Text != "  first  second\n" {
 		t.Fatalf("stream event = %#v", line.message)
+	}
+	if terminal := <-lines; !errors.Is(terminal.err, io.EOF) {
+		t.Fatalf("terminal error = %v, want EOF", terminal.err)
 	}
 }
 
@@ -141,10 +598,16 @@ func TestFinishRunClassifiesTerminalOutcomes(t *testing.T) {
 		{name: "failed result", resultSeen: true, result: streamMessage{Subtype: "error_during_execution", IsError: true}, wantState: "failed", wantError: true},
 		{name: "missing result", wantState: "failed", wantError: true},
 		{name: "success with bad exit", resultSeen: true, result: streamMessage{Subtype: "success"}, waitErr: errors.New("nonzero exit"), wantState: "failed", wantError: true},
-		{name: "interrupt without result", interrupted: true, wantState: "interrupted", wantError: true, wantInterrupt: true},
+		{name: "interrupt without result", interrupted: true, wantState: "failed", wantError: true},
 		{name: "failure after interrupt", interrupted: true, waitErr: errors.New("signal delivery failed"), wantState: "failed", wantError: true},
-		{name: "failed result after interrupt", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "error_during_execution", IsError: true}, waitErr: errors.New("exit 130"), wantState: "failed", wantError: true},
+		{name: "generic failed result after interrupt", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "error_max_turns", IsError: true}, waitErr: processExitError(t, 1), wantState: "failed", wantError: true},
+		{name: "execution error after SIGINT request is unconfirmed failure", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "error_during_execution", IsError: true}, waitErr: processExitError(t, 1), wantState: "failed", wantError: true},
+		{name: "generic result after SIGINT request", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "error_max_turns", IsError: true}, waitErr: errors.New("exit 1"), wantState: "failed", wantError: true},
+		{name: "cancelled result without SIGINT request", resultSeen: true, result: streamMessage{Subtype: "error_during_execution", IsError: true}, waitErr: processExitError(t, 1), wantState: "failed", wantError: true},
 		{name: "completed during interrupt", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "success"}, wantState: "completed"},
+		{name: "exit 130 without explicit interrupted evidence", interrupted: true, waitErr: processExitError(t, 130), wantState: "failed", wantError: true},
+		{name: "direct SIGINT does not overwrite conflicting failure result", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "error_max_turns", IsError: true}, waitErr: processExitError(t, 130), wantState: "failed", wantError: true},
+		{name: "explicit interrupted result", interrupted: true, resultSeen: true, result: streamMessage{Subtype: "interrupted"}, wantState: "interrupted", wantError: true, wantInterrupt: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			state, err := finishRun(test.interrupted, test.killed, test.resultSeen, test.result, test.waitErr)
@@ -154,15 +617,16 @@ func TestFinishRunClassifiesTerminalOutcomes(t *testing.T) {
 		})
 	}
 
-	command := exec.Command("sh", "-c", "exit 130")
-	if err := command.Run(); err == nil {
-		t.Fatal("exit 130 command unexpectedly succeeded")
-	} else {
-		state, finishErr := finishRun(true, false, false, streamMessage{}, err)
-		if state != "interrupted" || !errors.Is(finishErr, errInterrupted) {
-			t.Fatalf("finishRun(SIGINT) = (%q, %v), want interrupted", state, finishErr)
-		}
+}
+
+func processExitError(t *testing.T, code int) error {
+	t.Helper()
+	command := exec.Command("sh", "-c", "exit "+strconv.Itoa(code))
+	if err := command.Run(); err != nil {
+		return err
 	}
+	t.Fatalf("command unexpectedly exited with code 0; wanted %d", code)
+	return nil
 }
 
 func TestFinishRunClassifiesDirectSIGINTSignal(t *testing.T) {
@@ -177,6 +641,11 @@ func TestFinishRunClassifiesDirectSIGINTSignal(t *testing.T) {
 	state, err := finishRun(true, false, false, streamMessage{}, waitErr)
 	if state != "interrupted" || !errors.Is(err, errInterrupted) {
 		t.Fatalf("finishRun(SIGINT) = (%q, %v), want interrupted", state, err)
+	}
+
+	state, err = finishRun(true, false, true, streamMessage{Subtype: "error_max_turns", IsError: true}, waitErr)
+	if state != "failed" || err == nil || errors.Is(err, errInterrupted) {
+		t.Fatalf("finishRun(failure result, SIGINT) = (%q, %v), want failed", state, err)
 	}
 }
 
