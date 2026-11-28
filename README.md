@@ -14,7 +14,8 @@
 
 ## 開発の始め方
 
-- [用語集](GLOSSARY.md) を確認する。初期仕様とPhase 0の検証計画は別途整備予定。
+- [初期設計](docs/bootstrap.md) と [用語集](GLOSSARY.md) を確認する。
+- [Phase 0の検証計画・Issue案](docs/phase-0.md) を確認する。
 - [開発ルール](AGENTS.md) と [Factory Skills](docs/factory-skills.md) に従ってIssue単位で開発する。
 
 Codex用Skillsの正本は [`.agents/skills/`](.agents/skills/) に配置する。Claude Code用の `.claude/skills` は同じディレクトリへのシンボリックリンクとする。Linux/WSLではclone後にリンクとSkillの認識を確認する。リンクを利用できない環境では、個人側のSkills設定または手動コピーで代替し、正本を重複管理しない。
