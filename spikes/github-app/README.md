@@ -111,6 +111,24 @@ GO111MODULE=off go run . \
 
 ## Issue #9: 保護ブランチと最終マージ権限
 
+### 現行環境の観測とMVP判断（2026-11-28）
+
+Issue #9の人間による確認で、現在の検証用Private repositoryではSettings画面にRulesetsが強制適用されない旨の警告が表示された。これはそのrepositoryと現在の条件に対する観測であり、他のvisibilityやプランでも同じ結果になることを示すものではない。Rulesetの作成・有効化、App権限変更、実Appのpush/review/merge試行は行っていない。
+
+人間は、個人利用MVPで技術的に人間だけへmerge能力を分離できない残余リスクを許容した。人間が最終mergeする運用、repository・用途ごとの短命token、App秘密鍵のbackend隔離、管理者権限を与えない方針は維持する。ただし、`Contents: write` tokenを持つ実装担当にはGitHub側で有効な保護がなければpushやPR merge等の能力が残る。Skillsや指示による禁止は強制境界ではなく、このリスク許容を技術的な分離と説明しない。
+
+Rulesetsは利用可能なrepository/planでの**任意の追加防御**とし、MVP完了の必須条件にしない。broker方式と人間専用mergeの技術的な強制分離はMVP対象外。現在の検証環境に合わせた公開化、課金、設定変更や追加の実地試行は不要。将来、利用環境や脅威モデルが変わった場合は人間が再検討する。
+
+| 項目 | 状態 | 根拠・範囲 |
+| --- | --- | --- |
+| Issue #6のinstallation token、git/gh基本操作、read-only/対象外repo拒否 | 実施済み | README上部の2026-11-28実地報告（初回失敗の未特定原因も併記） |
+| 現行検証用Private repoでRulesetsが強制適用されるか | 確認済み: 現在の条件では強制適用されない | 人間がSettings画面の警告を確認。Ruleset自体は作成・変更していない |
+| MVP残余リスクの受容と採用方針 | 合意済み | Issue #2・#9。Rulesetsは任意、broker/厳密な強制分離はMVP対象外 |
+| 認証不要のspikeテスト・race/vet | 実施済み | PR #14の最新コードで認証なしのテストを実行 |
+| App direct push拒否、self-approval、別author reviewとrequired-review eligibility | 未実施 | 既存probeと将来手順は維持。結果は未確認 |
+| Ruleset A/B、未承認merge拒否、B拒否の帰属、A-only陽性対照、人間merge | 未実施 | 現行Private repoでは強制適用されない。任意の追加防御が使える環境での将来手順のみ記載 |
+| App秘密鍵を使ったPR #14の実地probe | 未実施 | 秘密鍵は人間が保持。今回追加試行しない |
+
 ### 調査結果（2026-11-28）
 
 - GitHub Freeではpublic repositoryのbranch protectionとbranch rulesetsを利用できる。rulesetsはpublic repositoryならFreeで利用でき、private repositoryではPro/Team/Enterprise Cloudが必要。private/internal repository向けpush rulesetsはTeamが必要だが、今回の検証にpush rulesetは使わない。
@@ -120,7 +138,7 @@ GO111MODULE=off go run . \
 - Classic branch protectionの「Restrict who can push」はpublicのorganization repositoryでGitHub Freeを含め利用できるが、personal repositoryでは利用できない。公開・個人repoの検証にはbranch rulesetを使う。ただしrulesetのrequired reviewは未レビューmergeを防ぐのであって、条件を満たしたPRのmerge actorを人間に限定するものではない。
 - #6の実地報告が確認したのはtoken発行・git/gh操作・read-only拒否・対象外repo拒否であり、Issue #9のブランチ保護・レビュー・merge動作はまだ実測していない。下記は実地手順であり、結果は人間が記録する。
 
-### 複数Rulesetによる候補構成
+### 任意の追加防御候補：複数Ruleset
 
 GitHubは同じbranchに適用される複数Rulesetを集約し、同じルールが競合すれば最も制限の強い設定を適用する。`Restrict updates` はbypass権限を持つactor以外の更新を禁止し、bypass mode `For pull requests only` はそのactorに直接pushを許さずPR経由の更新だけを許可する。Rulesetごとにbypass actorを設定できる。[Rulesetの集約](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)、[利用可能なルール](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)、[Ruleset作成とbypass mode](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
 
@@ -131,11 +149,11 @@ GitHubは同じbranchに適用される複数Rulesetを集約し、同じルー�
 
 意図はルールAを引き続き満たしたまま、ルールBのadmin例外をPR mergeのみに制限すること。単一Rulesetにreview gateとadmin bypassを同居させると、そのbypass actorは同Rulesetの他の規則まで迂回できる可能性があるため、actor例外をRestrict updatesだけの別Rulesetに分ける。GitHubが複数Rulesetを集約する仕様とruleset単位のbypass設定から導いた候補であり、**ルールBのPR-only bypassがルールAを迂回しないことは公式仕様の明示保証を確認できておらず、実地検証前の推論**である。human adminがPR-only actorであること、AppがAのrequired review/checkを満たした場合にだけBで拒否されること、通常の人間mergeではAが適用され続けることを同一の使い捨てPR条件で確認する。成功を確認するまで人間専用merge境界として扱わない。
 
-GitHubのruleset提供プランはpublic repositoryではFree、private repositoryではPro/Team/Enterprise Cloudなどに制約される。検証repositoryの現行visibility/planで使えない場合も、公開範囲変更や課金をせず停止する。別の既存適格環境を使うか、後述のbroker方式を選ぶ判断は人間に委ねる。
+GitHubのruleset提供プランはpublic repositoryではFree、private repositoryではPro/Team/Enterprise Cloudなどに制約される。ここで示す候補はRulesetsが強制適用可能な環境向けで、MVP完了条件ではない。現在の検証用Private repositoryでは前述の警告を確認済みのため、この手順を実施しない。利用可能な環境が後日必要になった場合も、新規public repo・課金・visibility変更をせず、既存環境で実施可能かを人間が判断する。
 
 ### 人間が後日行う検証repository設定
 
-以下は手順の提示のみ。今回、GitHub側の設定変更・App権限変更は行わない。Issue #6で準備済みの使い捨て検証repositoryだけで実施する。
+以下はRulesetsが強制適用できる検証repositoryが将来利用可能になった場合の任意手順である。現在の検証用Private repositoryでは実施しない。今回もGitHub側の設定変更・App権限変更は行わない。Issue #6で準備済みの使い捨て検証repositoryを使う場合は、実施前にその時点で有効なプランとRuleset適用可否を確認する。
 
 1. ruleset適用前にdefault branchから `ordior-guard-test` と `ordior-guard-control` の2 branchを作る。source PRは後から作成する。テストbranchが存在しないためRulesetを適用できない状態を避ける。
 2. `Settings` → `Rules` → `Rulesets` → `New branch ruleset` でルールAを作成する。Enforcement statusは `Active`、対象は `ordior-guard-*`。required approvalは1件、stale approval dismissと直近pushの別reviewer要件を有効化する。実在するrequired checkだけを登録し、bypass actorは空にする。`Restrict deletions` と `Block force pushes` も有効にする。
@@ -239,7 +257,7 @@ GitHubはinstallation tokenの権限から `Contents: write` を削って `Pull 
 
 したがって、同じApp秘密鍵を保持するプロセスからmerge-capable tokenのmintを制限することはできない。複数Rulesetの候補はApp actorをPR-only updatesから除外する設定が実環境で意図どおり作用するかを検証するもので、App秘密鍵保持主体に対する一般的な人間専用認可境界を保証するものではない。
 
-代替案は、merge-capable token/秘密鍵をagentに渡さずbrokerだけが保持し、broker APIを許可branchへのpushに限定すること。人間専用のmerge資格情報はbrokerからもagentからも分離し、人間が最終mergeする。agentに直接Contents:write tokenを渡したままでは、この境界は成立しない。今回brokerは実装しない。
+broker方式はMVP対象外であり、今回導入しない。将来再検討する場合の境界条件としては、merge-capable token/秘密鍵をagentに渡さずbrokerだけが保持し、broker APIを許可branchへのpushに限定する必要がある。agentへ直接 `Contents: write` tokenを渡したままではmergeを強制拒否できない。
 
 ### 操作別token権限
 
