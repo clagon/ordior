@@ -362,7 +362,7 @@ func TestPermissionSocketRejectsMismatchedAndDisconnectedResponses(t *testing.T)
 	}
 }
 
-func TestPermissionSocketRejectsDuplicateRequestIDs(t *testing.T) {
+func TestPermissionSocketClosesAfterOneDecision(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "ordior-permission-")
 	if err != nil {
 		t.Fatal(err)

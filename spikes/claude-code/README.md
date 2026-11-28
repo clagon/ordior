@@ -57,7 +57,7 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 以下の境界を実装と回帰テストで固定している。Claude Codeでの実地確認は上記手順を人間が実行するまで未確認である。
 
 - `PreToolUse` HookはBash要求ごとに呼ばれ、テスト固有の`touch <専用パス>`との完全一致だけを通常の権限判断へ進める。それ以外のBash要求、不正JSON、Hook入力エラーはdenyする。CLIの作業ディレクトリも専用一時ディレクトリにする。
-- `PermissionRequest` HookはClaude Codeが権限判断を必要とした要求でのみ呼ばれる。Hookと親の双方が固定コマンド・要求ID・対象ファイル不在を検証する。親の質問に対する完全な`y`/`n`一行だけを、その接続の同じ要求IDへ一回返す。
+- `PermissionRequest` HookはClaude Codeが権限判断を必要とした要求でのみ呼ばれる。親は要求ID・固定コマンド・対象ファイル不在を検証し、Hookは応答IDを照合する。親の質問に対する完全な`y`/`n`一行だけを、その接続の同じ要求IDへ一回返す。
 - Hookは要求JSONをstdinから読み、応答は`hookSpecificOutput.hookEventName=PermissionRequest`と`decision.behavior=allow|deny`でstdoutへ返す。`updatedPermissions`は返さないため許可ルールは保存しない。
 - Socket接続・応答は期限とサイズ上限を持つ。ID不一致、重複、不正要求、応答不正、切断、EOF、timeout、Socket不在はdenyする。親は最初の要求への回答後に受付を閉じるため、並列要求や遅れた回答が別の要求に流れない。
 - これは同一ユーザー内の検証用通信路であり、0700/0600や要求IDは同一UIDのプロセスに対する強制的な認可境界ではない。OS隔離は#7、製品の認可・承認信頼境界は本体設計で扱う。認可が確立済みとは主張しない。
