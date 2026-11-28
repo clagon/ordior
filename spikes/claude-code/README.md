@@ -81,6 +81,7 @@ MVPではGoから公式Claude Code CLIを起動し、PermissionRequest HookとUn
 次の事項は未確認であり、このspikeの結果から利用可能とは判断しない。
 
 - `AskUserQuestion`専用の応答経路。通常の会話とstream-jsonの次ターン入力で代替する方針だが、専用応答自体は試していない。
+- MCP permission toolの要求schemaとの互換性。
 - ARM64実機でのCLI・Hook実行。GoのARM64クロスビルド報告はあるが、実機確認ではない。
 - 製品の認可境界。0700/0600のSocketと要求IDは同一UIDプロセス間の強制的な認可にならない。
 - キャンセル連動。停止時はaccept済み接続やstdin読み取りを即時キャンセルせず、Socket期限まで最大約12秒待つ場合がある。
