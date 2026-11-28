@@ -233,44 +233,49 @@ func commandArgs(prompt, resumeID, allowedTools, permissionMCPConfig, permission
 	return args, nil
 }
 
-func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {
+func finishRun(interruptRequested, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {
 	if killed {
 		return "failed", errors.New("Claude Code was killed before completion")
 	}
-	if interrupted && (isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT)) {
+	if resultSeen {
+		if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isSignal(waitErr, syscall.SIGINT)) {
+			return "interrupted", errInterrupted
+		}
+		if result.Subtype != "success" || result.IsError {
+			if interruptRequested {
+				return "failed", fmt.Errorf("Claude Code returned a non-success result after stop request (result=%s, process=%s; cause unconfirmed)", result.Subtype, processOutcome(waitErr))
+			}
+			return "failed", fmt.Errorf("Claude Code returned a non-success result (subtype=%s, process=%s)", result.Subtype, processOutcome(waitErr))
+		}
+		if waitErr != nil {
+			return "failed", fmt.Errorf("Claude Code returned success with a failing process exit (%s)", processOutcome(waitErr))
+		}
+		return "completed", nil
+	}
+	if interruptRequested && isSignal(waitErr, syscall.SIGINT) {
 		return "interrupted", errInterrupted
 	}
-	if interrupted {
-		if resultSeen {
-			if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT)) {
-				return "interrupted", errInterrupted
-			}
-			if result.Subtype == "error_during_execution" && result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode) || isExitCode(waitErr, 1)) && !isSignal(waitErr, syscall.SIGTERM) {
-				return "interrupted", fmt.Errorf("%w (result=%s, is_error=true)", errInterrupted, result.Subtype)
-			}
-			if result.Subtype != "success" || result.IsError {
-				return "failed", fmt.Errorf("Claude Code returned a non-success result after SIGINT (subtype=%s)", result.Subtype)
-			}
-			if waitErr != nil {
-				return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
-			}
-			return "completed", nil
-		}
-		if waitErr == nil {
-			return "failed", errors.New("Claude Code exited without a result after SIGINT")
-		}
-		return "failed", fmt.Errorf("Claude Code failed after SIGINT: %w", waitErr)
+	if interruptRequested {
+		return "failed", fmt.Errorf("Claude Code exited without a result after stop request (process=%s; cause unconfirmed)", processOutcome(waitErr))
 	}
-	if !resultSeen {
-		return "failed", errors.New("Claude Code exited without a result event")
+	return "failed", fmt.Errorf("Claude Code exited without a result (process=%s)", processOutcome(waitErr))
+}
+
+func processOutcome(err error) string {
+	if err == nil {
+		return "exit_code=0"
 	}
-	if result.Subtype != "success" || result.IsError {
-		return "failed", fmt.Errorf("Claude Code returned a non-success result (subtype=%s)", result.Subtype)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return "unknown"
 	}
-	if waitErr != nil {
-		return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
+	if status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return "signal=" + status.Signal().String()
 	}
-	return "completed", nil
+	if code := exitErr.ExitCode(); code >= 0 {
+		return "exit_code=" + strconv.Itoa(code)
+	}
+	return "unknown"
 }
 
 func summarizeRateLimit(raw json.RawMessage) string {
@@ -282,12 +287,12 @@ func summarizeRateLimit(raw json.RawMessage) string {
 		return "info=invalid"
 	}
 	parts := []string{
-		"status=" + safeJSONField(info, "status"),
-		"resets_at=" + safeJSONField(info, "resetsAt"),
-		"type=" + safeJSONField(info, "rateLimitType"),
-		"overage=" + safeJSONField(info, "overageStatus"),
-		"overage_disabled_reason=" + safeJSONField(info, "overageDisabledReason"),
-		"using_overage=" + safeJSONField(info, "isUsingOverage"),
+		"status=" + enumJSONField(info, "status", "allowed", "allowed_warning", "rejected", "rate_limit"),
+		"resets_at=" + integerJSONField(info, "resetsAt"),
+		"type=" + enumJSONField(info, "rateLimitType", "five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus"),
+		"overage=" + enumJSONField(info, "overageStatus", "allowed", "rejected", "unavailable"),
+		"overage_disabled_reason=" + optionalReasonField(info, "overageDisabledReason"),
+		"using_overage=" + booleanJSONField(info, "isUsingOverage"),
 	}
 	var windows map[string]json.RawMessage
 	if value := info["unifiedWindows"]; len(value) > 0 {
@@ -299,14 +304,14 @@ func summarizeRateLimit(raw json.RawMessage) string {
 				if err := json.Unmarshal(windows[name], &window); err != nil || window == nil {
 					continue
 				}
-				parts = append(parts, name+"_utilization="+safeJSONField(window, "utilization"), name+"_resets_at="+safeJSONField(window, "resetsAt"), name+"_status="+safeJSONField(window, "status"))
+				parts = append(parts, name+"_utilization="+numberJSONField(window, "utilization"), name+"_resets_at="+integerJSONField(window, "resetsAt"), name+"_status="+enumJSONField(window, "status", "allowed", "allowed_warning", "rejected", "rate_limit"))
 			}
 		}
 	}
 	return strings.Join(parts, " ")
 }
 
-func safeJSONField(fields map[string]json.RawMessage, name string) string {
+func enumJSONField(fields map[string]json.RawMessage, name string, allowed ...string) string {
 	raw, ok := fields[name]
 	if !ok {
 		return "missing"
@@ -315,28 +320,78 @@ func safeJSONField(fields map[string]json.RawMessage, name string) string {
 		return "null"
 	}
 	var value string
-	if err := json.Unmarshal(raw, &value); err == nil {
-		return strings.Map(func(char rune) rune {
-			if char < 0x20 || char == 0x7f {
-				return '_'
-			}
-			return char
-		}, value)
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
 	}
-	var number json.Number
-	if err := json.Unmarshal(raw, &number); err == nil {
-		return number.String()
+	for _, candidate := range allowed {
+		if value == candidate {
+			return candidate
+		}
 	}
-	var boolean bool
-	if err := json.Unmarshal(raw, &boolean); err == nil {
-		return strconv.FormatBool(boolean)
-	}
-	return "invalid"
+	return "unknown"
 }
 
-func isExitCode(err error, code int) bool {
-	var exitErr *exec.ExitError
-	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+func optionalReasonField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	if value == "" {
+		return "empty"
+	}
+	return "present"
+}
+
+func integerJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value int64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	return strconv.FormatInt(value, 10)
+}
+
+func numberJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value float64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+func booleanJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "invalid"
+	}
+	return strconv.FormatBool(value)
 }
 
 func isSignal(err error, signal syscall.Signal) bool {
