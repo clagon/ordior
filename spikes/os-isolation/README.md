@@ -1,10 +1,10 @@
 # OS isolation probe (Issue #7)
 
-This spike checks Linux namespace availability, a minimal bubblewrap filesystem view, transient-service process cleanup, and a synthetic loopback endpoint. It creates fixtures only below a fresh mode-0700 temporary directory and removes them on exit if owned-unit cleanup succeeds. It does not inspect host credentials, existing projects, real sockets, LAN/Tailscale hosts, or remote services. No `sudo`, package install, user creation, firewall change, authentication change, or API request is part of the probe.
+This spike checks Linux namespace availability, a minimal bubblewrap filesystem view, the lifetime and cleanup of a synthetic loopback endpoint, and records an earlier transient-service process observation. The current probe does not start a systemd unit. It creates fixtures only below a fresh mode-0700 temporary directory and removes them on exit if endpoint cleanup succeeds. It does not inspect host credentials, existing projects, real sockets, LAN/Tailscale hosts, or remote services. No `sudo`, package install, user creation, firewall change, authentication change, or API request is part of the probe.
 
 ## Run
 
-Requirements: Bash, Python 3, Git, `rg`, bubblewrap, and a Linux `/proc`. The probe does not require root. `inspect` reports host capabilities; `all` also creates temporary fixtures and runs the tests. Process-tree stop testing requires an available user systemd manager; it reports NOT RUN otherwise.
+Requirements: Bash, Python 3, Git, `rg`, bubblewrap, and a Linux `/proc`. The probe does not require root. `inspect` reports host capabilities; `all` also creates temporary fixtures and runs the active checks. The process-tree result is always NOT RUN in the current probe; the previous host-side observation is documented below.
 
 ```sh
 ./spikes/os-isolation/probe.sh inspect
