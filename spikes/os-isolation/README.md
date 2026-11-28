@@ -19,7 +19,7 @@ The network test binds an HTTP endpoint to `127.0.0.1` in the probe process, che
 
 ## Observed in this run
 
-Both runs used Linux x86_64 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, UID/GID `1000/1000`, no effective capabilities, and seccomp filter mode `2`. ARM64 was not available. No dedicated account was created. The harness-restricted invocation had `NoNewPrivs=1`; a separate host-side invocation had `NoNewPrivs=0` and exposed the user's systemd manager. Results below keep those contexts separate.
+Both runs used Linux x86_64 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, a non-root user, no effective capabilities, and seccomp filter mode `2`. ARM64 was not available. No dedicated account was created. The harness-restricted invocation had `NoNewPrivs=1`; a separate host-side invocation had `NoNewPrivs=0` and exposed the user's systemd manager. Results below keep those contexts separate.
 
 | Area | Observation |
 | --- | --- |
