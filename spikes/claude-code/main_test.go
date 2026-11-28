@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -299,6 +300,136 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 	}
 }
 
+func TestPermissionSocketReturnsOnlyCorrelatedExplicitDecisions(t *testing.T) {
+	for _, test := range []struct{ answer, want string }{{"y\n", "allow"}, {"n\n", "deny"}, {"yes\n", "deny"}} {
+		t.Run(test.want+"/"+strings.TrimSpace(test.answer), func(t *testing.T) {
+			tempDir, err := os.MkdirTemp("", "ordior-permission-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+			target := filepath.Join(tempDir, "approved.txt")
+			listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				servePermissionRequests(listener, target, strings.NewReader(test.answer), time.Second)
+			}()
+			request := permissionRequest{}
+			request.ToolInput.Command = "touch " + shellQuote(target)
+			got, _ := exchangePermissionRequest(listener.Addr().String(), request, time.Second)
+			_ = listener.Close()
+			<-done
+			if got != test.want {
+				t.Fatalf("socket decision = %q, want %q", got, test.want)
+			}
+			if got == "allow" && permissionTargetState(target) != "absent" {
+				t.Fatal("approval changed target before the tool ran")
+			}
+		})
+	}
+}
+
+func TestPermissionSocketRejectsMismatchedAndDisconnectedResponses(t *testing.T) {
+	for _, test := range []string{"mismatched id", "disconnect"} {
+		t.Run(test, func(t *testing.T) {
+			listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "response.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				var request permissionExchange
+				if json.NewDecoder(conn).Decode(&request) != nil || test == "disconnect" {
+					return
+				}
+				_ = json.NewEncoder(conn).Encode(permissionExchange{ID: request.ID + "00", Decision: "allow"})
+			}()
+			request := permissionRequest{}
+			decision, _ := exchangePermissionRequest(listener.Addr().String(), request, time.Second)
+			if decision != "deny" {
+				t.Fatalf("invalid transport decision = %q, want deny", decision)
+			}
+		})
+	}
+}
+
+func TestPermissionSocketRejectsDuplicateRequestIDs(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	target := filepath.Join(tempDir, "approved.txt")
+	listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		servePermissionRequests(listener, target, strings.NewReader("y\n"), time.Second)
+	}()
+	socketPath := listener.Addr().String()
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := permissionExchange{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target)}
+	if err := json.NewEncoder(conn).Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	var response permissionExchange
+	if err := json.NewDecoder(conn).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if response.ID != request.ID || response.Decision != "allow" {
+		t.Fatalf("initial request response = %#v, want correlated allow", response)
+	}
+	<-done
+	if replay, err := net.Dial("unix", socketPath); err == nil {
+		_ = replay.Close()
+		t.Fatal("duplicate request connected after the one-time response")
+	}
+}
+
+func TestPermissionSocketTimeoutClosesApprovalRoute(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	target := filepath.Join(tempDir, "approved.txt")
+	listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, writer := io.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); servePermissionRequests(listener, target, reader, 20*time.Millisecond) }()
+	request := permissionRequest{}
+	request.ToolInput.Command = "touch " + shellQuote(target)
+	decision, _ := exchangePermissionRequest(listener.Addr().String(), request, 20*time.Millisecond)
+	_ = writer.Close()
+	_ = reader.Close()
+	<-done
+	if decision != "deny" || permissionTargetState(target) != "absent" {
+		t.Fatalf("timeout = %q, target=%s; want deny and absent", decision, permissionTargetState(target))
+	}
+	if decision, _ := exchangePermissionRequest(listener.Addr().String(), request, 20*time.Millisecond); decision != "deny" {
+		t.Fatalf("timed-out route accepted a later answer: %q", decision)
+	}
+}
+
 type errorReader struct{}
 
 func (errorReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
@@ -356,7 +487,7 @@ func TestPermissionTargetStateIsCheckedBeforeAndAfterApproval(t *testing.T) {
 }
 
 func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
-	args, target, cleanup, err := permissionHookTestArgs()
+	args, target, cleanup, err := permissionHookTestArgs(strings.NewReader(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +501,18 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		cleanup()
 		t.Fatalf("temporary settings/target missing: %v, %q", args, target)
 	}
+	tempDir := filepath.Dir(target)
+	for path, want := range map[string]os.FileMode{tempDir: 0o700, filepath.Join(tempDir, "approval.sock"): 0o600} {
+		info, err := os.Stat(path)
+		if err != nil {
+			cleanup()
+			t.Fatalf("stat temporary permission path %q: %v", path, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			cleanup()
+			t.Fatalf("temporary permission path %q mode = %v, want %v", path, got, want)
+		}
+	}
 	settingsBytes, err := os.ReadFile(settingsPath)
 	if err != nil {
 		cleanup()
@@ -381,7 +524,7 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := settings.Hooks["PermissionRequest"][0].Hooks[0]
-	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) {
+	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) || !containsArg(entry.Args, "-approval-socket") {
 		cleanup()
 		t.Fatalf("temporary PermissionRequest hook = %#v", entry)
 	}
@@ -401,6 +544,13 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		t.Fatalf("permission hook test unexpectedly uses safe-mode: %v", args)
 	}
 	cleanup()
+	socketPath := filepath.Join(tempDir, "approval.sock")
+	if _, err := os.Stat(socketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("approval socket remains after cleanup: %v", err)
+	}
+	if _, err := os.Stat(tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary directory remains after cleanup: %v", err)
+	}
 	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary settings remain after cleanup: %v", err)
 	}
