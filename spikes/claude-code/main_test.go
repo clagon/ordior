@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -283,6 +284,10 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 	if behavior, reason := permissionAnswerDecision(answer, timedOut, err); behavior != "deny" || reason != "timeout" {
 		t.Fatalf("no response decision = (%q, %q), want deny/timeout", behavior, reason)
 	}
+	answer, timedOut, err = readApprovalAnswer(delayedAnswerReader{answer: "y\n", delay: 20 * time.Millisecond}, time.Millisecond)
+	if answer != "" || !timedOut || err != nil {
+		t.Fatalf("late answer = (%q, %t, %v), want timeout denial", answer, timedOut, err)
+	}
 	for _, test := range []struct {
 		answer string
 		want   string
@@ -299,6 +304,244 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 	}
 }
 
+func TestPermissionSocketReturnsOnlyCorrelatedExplicitDecisions(t *testing.T) {
+	for _, test := range []struct{ answer, want string }{{"y\n", "allow"}, {"n\n", "deny"}, {"yes\n", "deny"}} {
+		t.Run(test.want+"/"+strings.TrimSpace(test.answer), func(t *testing.T) {
+			tempDir, err := os.MkdirTemp("", "ordior-permission-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+			target := filepath.Join(tempDir, "approved.txt")
+			listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				servePermissionRequests(listener, target, strings.NewReader(test.answer), time.Second)
+			}()
+			request := permissionRequest{}
+			request.ToolInput.Command = "touch " + shellQuote(target)
+			got, _ := exchangePermissionRequest(listener.Addr().String(), request, time.Second)
+			_ = listener.Close()
+			<-done
+			if got != test.want {
+				t.Fatalf("socket decision = %q, want %q", got, test.want)
+			}
+			if got == "allow" && permissionTargetState(target) != "absent" {
+				t.Fatal("approval changed target before the tool ran")
+			}
+		})
+	}
+}
+
+func TestReadPermissionMessageRequiresOneCompleteBoundedFrame(t *testing.T) {
+	valid, err := json.Marshal(permissionExchange{ID: "0123456789abcdef0123456789abcdef", Decision: "allow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownFields, err := json.Marshal(map[string]any{"id": "0123456789abcdef0123456789abcdef", "decision": "allow", "future": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		frame []byte
+		want  bool
+	}{
+		{name: "complete line", frame: append(append([]byte(nil), valid...), '\n'), want: true},
+		{name: "unknown fields ignored", frame: append(unknownFields, '\n'), want: true},
+		{name: "missing newline", frame: valid},
+		{name: "invalid suffix", frame: append(append([]byte(nil), valid...), []byte("!\n")...)},
+		{name: "extra line", frame: append(append(append([]byte(nil), valid...), '\n'), []byte("{}\n")...)},
+		{name: "over limit", frame: append(bytes.Repeat([]byte{' '}, permissionMessageLimit), '\n')},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var message permissionExchange
+			err := readPermissionMessage(bytes.NewReader(test.frame), &message)
+			if (err == nil) != test.want {
+				t.Fatalf("readPermissionMessage() error = %v, want success=%t", err, test.want)
+			}
+		})
+	}
+}
+
+func TestPermissionSocketDeniesMalformedRequestsWithoutUsingInput(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	target := filepath.Join(tempDir, "approved.txt")
+	valid, err := json.Marshal(permissionExchange{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := [][]byte{
+		valid,
+		append(append([]byte(nil), valid...), []byte("!\n")...),
+		append(append([]byte(nil), valid...), '\n', '{', '}', '\n'),
+		append(bytes.Repeat([]byte{' '}, permissionMessageLimit), '\n'),
+	}
+	for _, responseOnly := range []permissionExchange{
+		{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target), Decision: "allow"},
+		{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target), Message: "unexpected"},
+	} {
+		frame, err := json.Marshal(responseOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, append(frame, '\n'))
+	}
+	for i, frame := range frames {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				servePermissionRequests(listener, target, strings.NewReader("y\n"), time.Second)
+			}()
+			conn, err := net.Dial("unix", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			var response permissionExchange
+			err = readPermissionMessage(conn, &response)
+			_ = conn.Close()
+			<-done
+			_ = os.Remove(filepath.Join(tempDir, "approval.sock"))
+			if err != nil || response.Decision != "deny" || permissionTargetState(target) != "absent" {
+				t.Fatalf("malformed request response = %#v, err=%v, target=%s", response, err, permissionTargetState(target))
+			}
+		})
+	}
+}
+
+func TestPermissionSocketRejectsMismatchedAndDisconnectedResponses(t *testing.T) {
+	for _, test := range []string{"mismatched id", "disconnect", "missing newline", "invalid suffix", "over limit"} {
+		t.Run(test, func(t *testing.T) {
+			listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "response.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				var request permissionExchange
+				if json.NewDecoder(conn).Decode(&request) != nil || test == "disconnect" {
+					return
+				}
+				response := permissionExchange{ID: request.ID, Decision: "allow"}
+				if test == "mismatched id" {
+					response.ID += "00"
+				}
+				payload, _ := json.Marshal(response)
+				switch test {
+				case "missing newline":
+				case "invalid suffix":
+					payload = append(payload, []byte("!\n")...)
+				case "over limit":
+					payload = append(bytes.Repeat([]byte{' '}, permissionMessageLimit), '\n')
+				default:
+					payload = append(payload, '\n')
+				}
+				_, _ = conn.Write(payload)
+			}()
+			request := permissionRequest{}
+			decision, _ := exchangePermissionRequest(listener.Addr().String(), request, time.Second)
+			if decision != "deny" {
+				t.Fatalf("invalid transport decision = %q, want deny", decision)
+			}
+		})
+	}
+}
+
+func TestPermissionSocketClosesAfterOneDecision(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	target := filepath.Join(tempDir, "approved.txt")
+	listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		servePermissionRequests(listener, target, strings.NewReader("y\n"), time.Second)
+	}()
+	socketPath := listener.Addr().String()
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := permissionExchange{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target)}
+	if err := json.NewEncoder(conn).Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	var response permissionExchange
+	if err := json.NewDecoder(conn).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if response.ID != request.ID || response.Decision != "allow" {
+		t.Fatalf("initial request response = %#v, want correlated allow", response)
+	}
+	<-done
+	if replay, err := net.Dial("unix", socketPath); err == nil {
+		_ = replay.Close()
+		t.Fatal("duplicate request connected after the one-time response")
+	}
+}
+
+func TestPermissionSocketTimeoutClosesApprovalRoute(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	target := filepath.Join(tempDir, "approved.txt")
+	listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, writer := io.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); servePermissionRequests(listener, target, reader, 20*time.Millisecond) }()
+	request := permissionRequest{}
+	request.ToolInput.Command = "touch " + shellQuote(target)
+	decision, _ := exchangePermissionRequest(listener.Addr().String(), request, 20*time.Millisecond)
+	_ = writer.Close()
+	_ = reader.Close()
+	<-done
+	if decision != "deny" || permissionTargetState(target) != "absent" {
+		t.Fatalf("timeout = %q, target=%s; want deny and absent", decision, permissionTargetState(target))
+	}
+	if decision, _ := exchangePermissionRequest(listener.Addr().String(), request, 20*time.Millisecond); decision != "deny" {
+		t.Fatalf("timed-out route accepted a later answer: %q", decision)
+	}
+}
+
 type errorReader struct{}
 
 func (errorReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
@@ -307,6 +550,16 @@ type partialErrorReader struct{}
 
 func (partialErrorReader) Read(output []byte) (int, error) {
 	return copy(output, "y"), errors.New("disconnected")
+}
+
+type delayedAnswerReader struct {
+	answer string
+	delay  time.Duration
+}
+
+func (reader delayedAnswerReader) Read(output []byte) (int, error) {
+	time.Sleep(reader.delay)
+	return copy(output, reader.answer), nil
 }
 
 func TestPreToolGuardAllowsOnlyExactTemporaryTouch(t *testing.T) {
@@ -356,7 +609,7 @@ func TestPermissionTargetStateIsCheckedBeforeAndAfterApproval(t *testing.T) {
 }
 
 func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
-	args, target, cleanup, err := permissionHookTestArgs()
+	args, target, cleanup, err := permissionHookTestArgs(strings.NewReader(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,6 +623,18 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		cleanup()
 		t.Fatalf("temporary settings/target missing: %v, %q", args, target)
 	}
+	tempDir := filepath.Dir(target)
+	for path, want := range map[string]os.FileMode{tempDir: 0o700, filepath.Join(tempDir, "approval.sock"): 0o600} {
+		info, err := os.Stat(path)
+		if err != nil {
+			cleanup()
+			t.Fatalf("stat temporary permission path %q: %v", path, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			cleanup()
+			t.Fatalf("temporary permission path %q mode = %v, want %v", path, got, want)
+		}
+	}
 	settingsBytes, err := os.ReadFile(settingsPath)
 	if err != nil {
 		cleanup()
@@ -381,7 +646,7 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := settings.Hooks["PermissionRequest"][0].Hooks[0]
-	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) {
+	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) || !containsArg(entry.Args, "-approval-socket") {
 		cleanup()
 		t.Fatalf("temporary PermissionRequest hook = %#v", entry)
 	}
@@ -401,6 +666,13 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		t.Fatalf("permission hook test unexpectedly uses safe-mode: %v", args)
 	}
 	cleanup()
+	socketPath := filepath.Join(tempDir, "approval.sock")
+	if _, err := os.Stat(socketPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("approval socket remains after cleanup: %v", err)
+	}
+	if _, err := os.Stat(tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary directory remains after cleanup: %v", err)
+	}
 	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary settings remain after cleanup: %v", err)
 	}

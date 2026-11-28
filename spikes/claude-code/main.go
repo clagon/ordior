@@ -5,11 +5,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -93,7 +96,7 @@ func run() error {
 	if *permissionHookTest {
 		var cleanup func()
 		var err error
-		args, permissionTarget, cleanup, err = permissionHookTestArgs()
+		args, permissionTarget, cleanup, err = permissionHookTestArgs(os.Stdin)
 		if err != nil {
 			return err
 		}
@@ -272,7 +275,7 @@ type permissionHookEntry struct {
 	OnFailure string   `json:"onFailure"`
 }
 
-func permissionHookTestArgs() ([]string, string, func(), error) {
+func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 	tempDir, err := os.MkdirTemp("", "ordior-permission-")
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("create temporary permission test directory: %w", err)
@@ -283,6 +286,27 @@ func permissionHookTestArgs() ([]string, string, func(), error) {
 		return nil, "", nil, fmt.Errorf("secure temporary permission test directory: %w", err)
 	}
 	target := filepath.Join(tempDir, "approved.txt")
+	socketPath := filepath.Join(tempDir, "approval.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("create temporary approval socket: %w", err)
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		_ = listener.Close()
+		cleanup()
+		return nil, "", nil, fmt.Errorf("secure temporary approval socket: %w", err)
+	}
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		servePermissionRequests(listener, target, input, 10*time.Second)
+	}()
+	cleanup = func() {
+		_ = listener.Close()
+		<-serverDone
+		_ = os.RemoveAll(tempDir)
+	}
 	settingsPath := filepath.Join(tempDir, "settings.json")
 	hookExecutable, err := os.Executable()
 	if err != nil {
@@ -306,7 +330,7 @@ func permissionHookTestArgs() ([]string, string, func(), error) {
 					Matcher: "Bash",
 					Hooks: []permissionHookEntry{{
 						Type: "command", Command: hookExecutable,
-						Args:    []string{"-permission-hook", "-approval-target", target, "-approval-timeout", (10 * time.Second).String()},
+						Args:    []string{"-permission-hook", "-approval-target", target, "-approval-socket", socketPath, "-approval-timeout", (10 * time.Second).String()},
 						Timeout: 15, OnFailure: "block",
 					}},
 				},
@@ -352,11 +376,12 @@ func runPermissionHook(args []string) error {
 	flags := flag.NewFlagSet("permission-hook", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	target := flags.String("approval-target", "", "the only approved temporary file")
+	socketPath := flags.String("approval-socket", "", "the parent approval socket")
 	timeout := flags.Duration("approval-timeout", 10*time.Second, "human response timeout")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if !validPermissionTarget(*target) {
+	if !validPermissionTarget(*target) || *socketPath == "" {
 		return writePermissionDecision(os.Stdout, "deny", "invalid temporary approval target")
 	}
 	input, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
@@ -370,29 +395,91 @@ func runPermissionHook(args []string) error {
 	if err := requireAbsentTarget(*target); err != nil {
 		return writePermissionDecision(os.Stdout, "deny", err.Error())
 	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return writePermissionDecision(os.Stdout, "deny", "human terminal unavailable; denied")
-	}
-	defer tty.Close()
-	fmt.Fprintf(tty, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.ToolInput.Command, *timeout)
-	fmt.Fprintln(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
-	answer, timedOut, readErr := readApprovalAnswer(tty, *timeout)
-	behavior, reason := permissionAnswerDecision(answer, timedOut, readErr)
+	behavior, reason := exchangePermissionRequest(*socketPath, request, *timeout)
 	if behavior == "allow" {
-		fmt.Fprintln(tty, "Allowed once.")
-		fmt.Fprintln(os.Stderr, "permission_test: decision=allow")
 		return writePermissionDecision(os.Stdout, "allow", "")
 	}
-	if reason == "timeout" {
-		fmt.Fprintln(tty, "\nNo response; denied.")
-	} else if reason == "incomplete" {
-		fmt.Fprintln(tty, "\nResponse ended before a complete line; denied.")
-	} else {
-		fmt.Fprintln(tty, "Denied.")
+	return writePermissionDecision(os.Stdout, "deny", "parent did not return an explicit allow: "+reason)
+}
+
+type permissionExchange struct {
+	ID       string `json:"id"`
+	Command  string `json:"command"`
+	Decision string `json:"decision,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
+const permissionMessageLimit = 4096
+
+func exchangePermissionRequest(socketPath string, request permissionRequest, timeout time.Duration) (string, string) {
+	var idBytes [16]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return "deny", "request id unavailable"
 	}
-	fmt.Fprintf(os.Stderr, "permission_test: decision=deny reason=%s\n", reason)
-	return writePermissionDecision(os.Stdout, "deny", "human response was not an explicit complete allow")
+	id := hex.EncodeToString(idBytes[:])
+	conn, err := net.DialTimeout("unix", socketPath, timeout)
+	if err != nil {
+		return "deny", "parent unavailable"
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(timeout + 2*time.Second)
+	_ = conn.SetDeadline(deadline)
+	if err := json.NewEncoder(conn).Encode(permissionExchange{ID: id, Command: request.ToolInput.Command}); err != nil {
+		return "deny", "request send failed"
+	}
+	if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+		return "deny", "request close failed"
+	}
+	var response permissionExchange
+	if err := readPermissionMessage(conn, &response); err != nil {
+		return "deny", "parent response unavailable"
+	}
+	if response.ID != id || (response.Decision != "allow" && response.Decision != "deny") {
+		return "deny", "parent response did not match request"
+	}
+	return response.Decision, response.Message
+}
+
+func servePermissionRequests(listener net.Listener, target string, input io.Reader, timeout time.Duration) {
+	defer listener.Close()
+	conn, err := listener.Accept()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(timeout + 2*time.Second)
+	_ = conn.SetDeadline(deadline)
+	var request permissionExchange
+	decodeErr := readPermissionMessage(conn, &request)
+	decision, reason := "deny", "invalid request"
+	if decodeErr == nil && request.Decision == "" && request.Message == "" && validPermissionRequestID(request.ID) && request.Command == "touch "+shellQuote(target) && requireAbsentTarget(target) == nil {
+		approvalTimeout := timeout
+		if remaining := time.Until(deadline); remaining < approvalTimeout {
+			approvalTimeout = remaining
+		}
+		fmt.Fprintln(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
+		fmt.Fprintf(os.Stderr, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.Command, approvalTimeout)
+		answer, timedOut, readErr := readApprovalAnswer(input, approvalTimeout)
+		decision, reason = permissionAnswerDecision(answer, timedOut, readErr)
+		fmt.Fprintf(os.Stderr, "permission_test: decision=%s reason=%s\n", decision, reason)
+	}
+	_ = json.NewEncoder(conn).Encode(permissionExchange{ID: request.ID, Decision: decision, Message: reason})
+}
+
+func readPermissionMessage(input io.Reader, message *permissionExchange) error {
+	frame, err := io.ReadAll(io.LimitReader(input, permissionMessageLimit+1))
+	if err != nil {
+		return err
+	}
+	if len(frame) == 0 || len(frame) > permissionMessageLimit || frame[len(frame)-1] != '\n' || bytes.Count(frame, []byte{'\n'}) != 1 {
+		return errors.New("permission message must be one newline-terminated frame within the size limit")
+	}
+	return json.Unmarshal(frame, message)
+}
+
+func validPermissionRequestID(id string) bool {
+	decoded, err := hex.DecodeString(id)
+	return err == nil && len(decoded) == 16 && len(id) == 32
 }
 
 func runPreToolGuard(args []string) error {
@@ -489,14 +576,18 @@ func readApprovalAnswer(input io.Reader, timeout time.Duration) (string, bool, e
 		err  error
 	}
 	answer := make(chan answerResult, 1)
+	deadline := time.Now().Add(timeout)
 	go func() {
-		line, err := bufio.NewReader(input).ReadString('\n')
+		line, err := bufio.NewReader(io.LimitReader(input, 4096)).ReadString('\n')
 		answer <- answerResult{line: line, err: err}
 	}()
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case result := <-answer:
+		if !time.Now().Before(deadline) {
+			return "", true, nil
+		}
 		if result.err != nil {
 			return "", false, result.err
 		}
