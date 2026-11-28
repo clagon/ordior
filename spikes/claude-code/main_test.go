@@ -284,6 +284,10 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 	if behavior, reason := permissionAnswerDecision(answer, timedOut, err); behavior != "deny" || reason != "timeout" {
 		t.Fatalf("no response decision = (%q, %q), want deny/timeout", behavior, reason)
 	}
+	answer, timedOut, err = readApprovalAnswer(delayedAnswerReader{answer: "y\n", delay: 20 * time.Millisecond}, time.Millisecond)
+	if answer != "" || !timedOut || err != nil {
+		t.Fatalf("late answer = (%q, %t, %v), want timeout denial", answer, timedOut, err)
+	}
 	for _, test := range []struct {
 		answer string
 		want   string
@@ -333,8 +337,99 @@ func TestPermissionSocketReturnsOnlyCorrelatedExplicitDecisions(t *testing.T) {
 	}
 }
 
+func TestReadPermissionMessageRequiresOneCompleteBoundedFrame(t *testing.T) {
+	valid, err := json.Marshal(permissionExchange{ID: "0123456789abcdef0123456789abcdef", Decision: "allow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownFields, err := json.Marshal(map[string]any{"id": "0123456789abcdef0123456789abcdef", "decision": "allow", "future": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		frame []byte
+		want  bool
+	}{
+		{name: "complete line", frame: append(append([]byte(nil), valid...), '\n'), want: true},
+		{name: "unknown fields ignored", frame: append(unknownFields, '\n'), want: true},
+		{name: "missing newline", frame: valid},
+		{name: "invalid suffix", frame: append(append([]byte(nil), valid...), []byte("!\n")...)},
+		{name: "extra line", frame: append(append(append([]byte(nil), valid...), '\n'), []byte("{}\n")...)},
+		{name: "over limit", frame: append(bytes.Repeat([]byte{' '}, permissionMessageLimit), '\n')},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var message permissionExchange
+			err := readPermissionMessage(bytes.NewReader(test.frame), &message)
+			if (err == nil) != test.want {
+				t.Fatalf("readPermissionMessage() error = %v, want success=%t", err, test.want)
+			}
+		})
+	}
+}
+
+func TestPermissionSocketDeniesMalformedRequestsWithoutUsingInput(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+	target := filepath.Join(tempDir, "approved.txt")
+	valid, err := json.Marshal(permissionExchange{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := [][]byte{
+		valid,
+		append(append([]byte(nil), valid...), []byte("!\n")...),
+		append(append([]byte(nil), valid...), '\n', '{', '}', '\n'),
+		append(bytes.Repeat([]byte{' '}, permissionMessageLimit), '\n'),
+	}
+	for _, responseOnly := range []permissionExchange{
+		{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target), Decision: "allow"},
+		{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target), Message: "unexpected"},
+	} {
+		frame, err := json.Marshal(responseOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, append(frame, '\n'))
+	}
+	for i, frame := range frames {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			listener, err := net.Listen("unix", filepath.Join(tempDir, "approval.sock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				servePermissionRequests(listener, target, strings.NewReader("y\n"), time.Second)
+			}()
+			conn, err := net.Dial("unix", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			var response permissionExchange
+			err = readPermissionMessage(conn, &response)
+			_ = conn.Close()
+			<-done
+			_ = os.Remove(filepath.Join(tempDir, "approval.sock"))
+			if err != nil || response.Decision != "deny" || permissionTargetState(target) != "absent" {
+				t.Fatalf("malformed request response = %#v, err=%v, target=%s", response, err, permissionTargetState(target))
+			}
+		})
+	}
+}
+
 func TestPermissionSocketRejectsMismatchedAndDisconnectedResponses(t *testing.T) {
-	for _, test := range []string{"mismatched id", "disconnect"} {
+	for _, test := range []string{"mismatched id", "disconnect", "missing newline", "invalid suffix", "over limit"} {
 		t.Run(test, func(t *testing.T) {
 			listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "response.sock"))
 			if err != nil {
@@ -351,7 +446,21 @@ func TestPermissionSocketRejectsMismatchedAndDisconnectedResponses(t *testing.T)
 				if json.NewDecoder(conn).Decode(&request) != nil || test == "disconnect" {
 					return
 				}
-				_ = json.NewEncoder(conn).Encode(permissionExchange{ID: request.ID + "00", Decision: "allow"})
+				response := permissionExchange{ID: request.ID, Decision: "allow"}
+				if test == "mismatched id" {
+					response.ID += "00"
+				}
+				payload, _ := json.Marshal(response)
+				switch test {
+				case "missing newline":
+				case "invalid suffix":
+					payload = append(payload, []byte("!\n")...)
+				case "over limit":
+					payload = append(bytes.Repeat([]byte{' '}, permissionMessageLimit), '\n')
+				default:
+					payload = append(payload, '\n')
+				}
+				_, _ = conn.Write(payload)
 			}()
 			request := permissionRequest{}
 			decision, _ := exchangePermissionRequest(listener.Addr().String(), request, time.Second)
@@ -385,6 +494,9 @@ func TestPermissionSocketClosesAfterOneDecision(t *testing.T) {
 	}
 	request := permissionExchange{ID: "0123456789abcdef0123456789abcdef", Command: "touch " + shellQuote(target)}
 	if err := json.NewEncoder(conn).Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
 	var response permissionExchange
@@ -438,6 +550,16 @@ type partialErrorReader struct{}
 
 func (partialErrorReader) Read(output []byte) (int, error) {
 	return copy(output, "y"), errors.New("disconnected")
+}
+
+type delayedAnswerReader struct {
+	answer string
+	delay  time.Duration
+}
+
+func (reader delayedAnswerReader) Read(output []byte) (int, error) {
+	time.Sleep(reader.delay)
+	return copy(output, reader.answer), nil
 }
 
 func TestPreToolGuardAllowsOnlyExactTemporaryTouch(t *testing.T) {

@@ -409,6 +409,8 @@ type permissionExchange struct {
 	Message  string `json:"message,omitempty"`
 }
 
+const permissionMessageLimit = 4096
+
 func exchangePermissionRequest(socketPath string, request permissionRequest, timeout time.Duration) (string, string) {
 	var idBytes [16]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
@@ -420,12 +422,16 @@ func exchangePermissionRequest(socketPath string, request permissionRequest, tim
 		return "deny", "parent unavailable"
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout + 2*time.Second))
+	deadline := time.Now().Add(timeout + 2*time.Second)
+	_ = conn.SetDeadline(deadline)
 	if err := json.NewEncoder(conn).Encode(permissionExchange{ID: id, Command: request.ToolInput.Command}); err != nil {
 		return "deny", "request send failed"
 	}
+	if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
+		return "deny", "request close failed"
+	}
 	var response permissionExchange
-	if err := json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&response); err != nil {
+	if err := readPermissionMessage(conn, &response); err != nil {
 		return "deny", "parent response unavailable"
 	}
 	if response.ID != id || (response.Decision != "allow" && response.Decision != "deny") {
@@ -441,18 +447,34 @@ func servePermissionRequests(listener net.Listener, target string, input io.Read
 		return
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout + 2*time.Second))
+	deadline := time.Now().Add(timeout + 2*time.Second)
+	_ = conn.SetDeadline(deadline)
 	var request permissionExchange
-	decodeErr := json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&request)
+	decodeErr := readPermissionMessage(conn, &request)
 	decision, reason := "deny", "invalid request"
-	if decodeErr == nil && validPermissionRequestID(request.ID) && request.Command == "touch "+shellQuote(target) && requireAbsentTarget(target) == nil {
+	if decodeErr == nil && request.Decision == "" && request.Message == "" && validPermissionRequestID(request.ID) && request.Command == "touch "+shellQuote(target) && requireAbsentTarget(target) == nil {
+		approvalTimeout := timeout
+		if remaining := time.Until(deadline); remaining < approvalTimeout {
+			approvalTimeout = remaining
+		}
 		fmt.Fprintln(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
-		fmt.Fprintf(os.Stderr, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.Command, timeout)
-		answer, timedOut, readErr := readApprovalAnswer(input, timeout)
+		fmt.Fprintf(os.Stderr, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.Command, approvalTimeout)
+		answer, timedOut, readErr := readApprovalAnswer(input, approvalTimeout)
 		decision, reason = permissionAnswerDecision(answer, timedOut, readErr)
 		fmt.Fprintf(os.Stderr, "permission_test: decision=%s reason=%s\n", decision, reason)
 	}
 	_ = json.NewEncoder(conn).Encode(permissionExchange{ID: request.ID, Decision: decision, Message: reason})
+}
+
+func readPermissionMessage(input io.Reader, message *permissionExchange) error {
+	frame, err := io.ReadAll(io.LimitReader(input, permissionMessageLimit+1))
+	if err != nil {
+		return err
+	}
+	if len(frame) == 0 || len(frame) > permissionMessageLimit || frame[len(frame)-1] != '\n' || bytes.Count(frame, []byte{'\n'}) != 1 {
+		return errors.New("permission message must be one newline-terminated frame within the size limit")
+	}
+	return json.Unmarshal(frame, message)
 }
 
 func validPermissionRequestID(id string) bool {
@@ -554,14 +576,18 @@ func readApprovalAnswer(input io.Reader, timeout time.Duration) (string, bool, e
 		err  error
 	}
 	answer := make(chan answerResult, 1)
+	deadline := time.Now().Add(timeout)
 	go func() {
 		line, err := bufio.NewReader(io.LimitReader(input, 4096)).ReadString('\n')
 		answer <- answerResult{line: line, err: err}
 	}()
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
 	case result := <-answer:
+		if !time.Now().Before(deadline) {
+			return "", true, nil
+		}
 		if result.err != nil {
 			return "", false, result.err
 		}

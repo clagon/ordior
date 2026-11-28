@@ -59,8 +59,9 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 - `PreToolUse` HookはBash要求ごとに呼ばれ、テスト固有の`touch <専用パス>`との完全一致だけを通常の権限判断へ進める。それ以外のBash要求、不正JSON、Hook入力エラーはdenyする。CLIの作業ディレクトリも専用一時ディレクトリにする。
 - `PermissionRequest` HookはClaude Codeが権限判断を必要とした要求でのみ呼ばれる。親は要求ID・固定コマンド・対象ファイル不在を検証し、Hookは応答IDを照合する。親の質問に対する完全な`y`/`n`一行だけを、その接続の同じ要求IDへ一回返す。
 - Hookは要求JSONをstdinから読み、応答は`hookSpecificOutput.hookEventName=PermissionRequest`と`decision.behavior=allow|deny`でstdoutへ返す。`updatedPermissions`は返さないため許可ルールは保存しない。
-- Socket接続・応答は期限とサイズ上限を持つ。ID不一致、重複、不正要求、応答不正、切断、EOF、timeout、Socket不在はdenyする。親は最初の要求への回答後に受付を閉じるため、並列要求や遅れた回答が別の要求に流れない。
+- 要求・応答は4KiB以内の単一改行終端JSONフレームとし、送信側の書き込み半閉鎖または接続終了まで読んでから検証する。不完全なEOF、余分な行、不正な末尾データ、上限超過、ID不一致、重複、不正要求、切断、timeout、Socket不在はdenyする。要求内の`decision`/`message`が空でなければ拒否し、その他の未知fieldは無視する。親は最初の要求への回答後に受付を閉じるため、並列要求や遅れた回答が別の要求に流れない。
 - これは同一ユーザー内の検証用通信路であり、0700/0600や要求IDは同一UIDのプロセスに対する強制的な認可境界ではない。OS隔離は#7、製品の認可・承認信頼境界は本体設計で扱う。認可が確立済みとは主張しない。
+- 停止・後片付けではlistenerを閉じるが、accept済み接続の読み取りやstdinの人間応答待ちは即時キャンセルしない。Socket接続全体の期限は12秒で、親のstdin応答待ちは10秒または残りSocket期限の短い方で終了し、回答受信後も期限到達済みならdenyする。このspikeでは停止時に最大12秒程度待つ場合があり、製品ではstdinとSocketのキャンセル連動が必要。
 - `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`に加え、両Hookの`onFailure: block`でprompt fallbackとHook起動失敗時の実行を防ぐ。Claudeの作業ディレクトリは一時設定とテスト対象だけを置く専用一時領域で、プロンプトも固定の一回の操作に限定する。管理ポリシーはCLI側で維持される。
 - Hook timeoutは公式契約どおり秒単位で設定する。Hook実行は15秒、親の応答待ちは10秒、Socket I/Oは応答待ちより長い期限とする。
 - 今回のテストは認証不要のローカルSocketで相関、明示判断、timeout、切断、後片付けを確認する。Claude Codeを使った人間によるallow/deny/無応答の実地確認は未実施である。
