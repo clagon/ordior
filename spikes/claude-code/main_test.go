@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -159,4 +163,52 @@ func TestFinishRunClassifiesTerminalOutcomes(t *testing.T) {
 			t.Fatalf("finishRun(SIGINT) = (%q, %v), want interrupted", state, finishErr)
 		}
 	}
+}
+
+func TestFinishRunClassifiesDirectSIGINTSignal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("verifies Linux process signal status")
+	}
+	waitErr := runFakeCLIUntilSignal(t, os.Interrupt)
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != -1 {
+		t.Fatalf("fake CLI wait error = %v, want direct signal exit code -1", waitErr)
+	}
+	state, err := finishRun(true, false, false, streamMessage{}, waitErr)
+	if state != "interrupted" || !errors.Is(err, errInterrupted) {
+		t.Fatalf("finishRun(SIGINT) = (%q, %v), want interrupted", state, err)
+	}
+}
+
+func TestFinishRunRejectsUnrelatedSignalAfterSIGINTRequest(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("verifies Linux process signal status")
+	}
+	waitErr := runFakeCLIUntilSignal(t, syscall.SIGTERM)
+	state, err := finishRun(true, false, false, streamMessage{}, waitErr)
+	if state != "failed" || err == nil || errors.Is(err, errInterrupted) {
+		t.Fatalf("finishRun(SIGTERM) = (%q, %v), want failed", state, err)
+	}
+}
+
+func runFakeCLIUntilSignal(t *testing.T, signal os.Signal) error {
+	t.Helper()
+	fakeCLI := filepath.Join(t.TempDir(), "fake-claude")
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sleep, fakeCLI); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(fakeCLI, "30")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Process.Signal(signal); err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		t.Fatal(err)
+	}
+	return command.Wait()
 }

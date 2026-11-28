@@ -193,7 +193,7 @@ func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitE
 	}
 	if interrupted {
 		if resultSeen {
-			if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode)) {
+			if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT)) {
 				return "interrupted", errInterrupted
 			}
 			if result.Subtype != "success" || result.IsError {
@@ -204,7 +204,7 @@ func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitE
 			}
 			return "completed", nil
 		}
-		if waitErr == nil || isExitCode(waitErr, sigintExitCode) {
+		if waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT) {
 			return "interrupted", errInterrupted
 		}
 		return "failed", fmt.Errorf("Claude Code failed after SIGINT: %w", waitErr)
@@ -224,6 +224,15 @@ func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitE
 func isExitCode(err error, code int) bool {
 	var exitErr *exec.ExitError
 	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+}
+
+func isSignal(err error, signal syscall.Signal) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return false
+	}
+	status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == signal
 }
 
 func retryCategory(category string) string {
