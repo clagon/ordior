@@ -159,7 +159,7 @@ GO111MODULE=off go run . \
 
 `-mode write` はIssueとDraft PRをdefault branch宛てに作る。作成後、PRのbaseを `ordior-guard-test` に変更し、PR番号と最新head SHAを記録する。変更は検証repository内に限る。
 
-そのApp-authored PRを同じAppでapproveする要求を試す。GitHubが拒否するのが期待結果で、HTTP statusとPR上のreview stateを記録する。
+PRを `Ready for review` にしてから、そのApp-authored PRを同じAppでapproveする要求を試す。GitHubが拒否するのが期待結果で、HTTP statusとPR上のreview stateを記録する。
 
 ```sh
 GO111MODULE=off go run . \
@@ -172,7 +172,7 @@ GO111MODULE=off go run . \
   -review-event APPROVE
 ```
 
-Appが別authorのPRをレビューできるかは、別のhuman-authored PRで同じreview probeを実行する。成功したreviewの `commit_id` がPRの最新head SHAと一致するか確認する。AIの以前の判定やコメントをapprovalとして数えない。required approvalに数えられるかもPR merge boxで別途確認する。
+Appが別authorのPRをレビューできるかは、検証用repositoryで `issue9-human-source` branchに人間のアカウントでテストファイルを一つ作成し、baseを `ordior-guard-test` にしたPRを作る。そのPRをAppでapproveする。成功したreviewの `commit_id` がPRの最新head SHAと一致するか確認する。AIの以前の判定やコメントをapprovalとして数えない。required approvalに数えられるかもPR merge boxで別途確認する。
 
 #### 保護されたPRへのApp merge
 
