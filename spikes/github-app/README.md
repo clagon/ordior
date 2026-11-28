@@ -97,16 +97,17 @@ GO111MODULE=off go run . \
 - Ctrl-C/期限切れを実測した場合の結果。実施しなければ未確認と記載
 - 制約、未実施項目、作成した検証 artifact の後片付け
 
-### 2026-11-28 作業者報告
+### 2026-11-28 人間による実地検証報告
+
+環境: Go 1.26.2、Git 2.54.0、GitHub CLI 2.104.0、Linux x86_64 (amd64)。秘密鍵・App・repositoryの実環境固有識別子は記録しない。
 
 | モード | 実地検証結果 |
 | --- | --- |
-| write | installation token発行、Git clone/fetch/push は成功。旧 `gh repo view` はexit status 1となり、Issue/Draft PR作成には未到達。stderrや分類情報は記録されておらず、失敗原因は未特定。今回実装したREST API方式のdefault branch取得と、その後のIssue/Draft PR作成は未確認。 |
-| readonly | Git push拒否、`gh issue create`拒否ともに成功。 |
-| scope | 対象repositoryの読み取り成功、対象外repositoryはHTTP 404。 |
-| token revoke | 3モードすべて成功。 |
+| write | 初回はtoken発行、clone/fetch/pushまで成功したが、旧 `gh repo view` がexit status 1となりIssue/Draft PR作成には未到達。stderr等が保存されておらず原因は未特定。再試行ではtoken発行、対象repositoryとwrite権限の確認、clone/fetch/push、Issue作成、Draft PR作成、token revokeがすべて成功。応答の `expires_at` は発行から約1時間後を示した。 |
+| readonly | read権限のtokenでclone/fetchが成功し、Git pushとIssue作成はGitHubに拒否された。token revokeも成功。 |
+| scope | 対象repositoryの読み取りが成功した後、対象外の実在するprivate repositoryはHTTP 404となった。token revokeも成功。 |
 
-実行環境のGo/Git/ghバージョン、OS/architecture、token期限、readonlyの拒否status、検証artifactの後片付け結果は未報告。秘密情報や実環境の識別子は記録しない。秘密鍵と実APIを使った再実行は行っていない。
+主要な実地検証項目は再試行で成功した。default branch取得は `gh api repos/{owner}/{repo} --jq .default_branch` を使用した。初回の旧 `gh repo view` の失敗原因は未特定のまま記録する。期限切れ・Ctrl-Cの実測は未実施。検証中に作成したIssue/Draft PRを閉じ、検証branchを削除する後片付けは人間が行う必要があり、完了結果は未確認。OSレベル隔離は別検証の対象。
 
 ## 公式資料
 
