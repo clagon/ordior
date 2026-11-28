@@ -98,8 +98,13 @@ scope_launcher_pid=''
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
-  if [[ -n "$worker_group" ]]; then
+  if [[ -z "$worker_group" && -s "$root/pids.txt.group" ]]; then
+    worker_group=$(cat "$root/pids.txt.group" 2>/dev/null || true)
+  fi
+  if [[ "$worker_group" =~ ^[0-9]+$ ]]; then
     kill -KILL -- "-$worker_group" 2>/dev/null || true
+  fi
+  if [[ -n "$worker_group" ]]; then
     [[ -z "$worker_pid" ]] || wait "$worker_pid" 2>/dev/null || true
   fi
   if [[ -n "$scope_unit" ]] && systemctl --user show "$scope_unit" >/dev/null 2>&1; then
@@ -206,6 +211,13 @@ cat >"$root/tree.py" <<'PY'
 import os, signal, subprocess, sys, time
 pidfile = sys.argv[1]
 if len(sys.argv) > 2 and sys.argv[2] == 'worker':
+    def stop_worker(signum, frame):
+        try: os.killpg(os.getpgrp(), signal.SIGKILL)
+        except ProcessLookupError: pass
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGINT, stop_worker)
+    signal.signal(signal.SIGTERM, stop_worker)
+    open(pidfile + '.group', 'w').write(str(os.getpgrp()))
     child = os.fork()
     if child == 0:
         grandchild = os.fork()
@@ -219,6 +231,13 @@ if len(sys.argv) > 2 and sys.argv[2] == 'worker':
 
 worker = subprocess.Popen([sys.executable, __file__, pidfile, 'worker'], start_new_session=True)
 group = worker.pid
+open(pidfile + '.group', 'w').write(str(group))
+def stop_controller(signum, frame):
+    try: os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError: pass
+    raise SystemExit(128 + signum)
+signal.signal(signal.SIGINT, stop_controller)
+signal.signal(signal.SIGTERM, stop_controller)
 try:
     deadline = time.monotonic() + 3
     while not os.path.exists(pidfile) and time.monotonic() < deadline: time.sleep(.02)
@@ -273,7 +292,26 @@ finally:
     try: worker.wait(timeout=3)
     except subprocess.TimeoutExpired: worker.kill(); worker.wait()
 PY
-python3 "$root/tree.py" "$root/pids.txt"
+python3 "$root/tree.py" "$root/pids.txt" &
+worker_pid=$!
+for _ in $(seq 1 150); do
+  if [[ -s "$root/pids.txt.group" ]]; then
+    worker_group=$(cat "$root/pids.txt.group")
+    break
+  fi
+  if ! kill -0 "$worker_pid" 2>/dev/null; then break; fi
+  sleep .02
+done
+if [[ ! "$worker_group" =~ ^[0-9]+$ ]]; then
+  wait "$worker_pid" || true
+  worker_pid=''
+  echo 'process-group probe: FAIL (worker group was not published)' >&2
+  exit 1
+fi
+wait "$worker_pid"
+worker_pid=''
+worker_group=''
+rm -f "$root/pids.txt.group"
 
 echo '== systemd transient-scope cleanup =='
 if systemctl --user show -p ControlGroup >/dev/null 2>&1; then
