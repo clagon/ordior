@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+set +b
 
 # Issue #7用の非破壊プローブ。作成物は専用一時ディレクトリに限る。
 
@@ -90,29 +91,64 @@ chmod 600 "$outside/fake-secret.txt"
 printf 'host-tmp-only\n' >"$root/host-tmp-sentinel"
 
 endpoint_pid=''
-worker_pid=''
-worker_group=''
-scope_unit=''
-scope_launcher_pid=''
+process_unit=''
+scope_cleanup_failed=0
+
+proc_state() {
+  awk '{sub(/^.*\) /, ""); print $1}' "/proc/$1/stat" 2>/dev/null || true
+}
+
+identity_alive() {
+  local pid=$1 expected=$2 actual
+  [[ "$pid" =~ ^[0-9]+$ && "$expected" =~ ^[0-9]+$ ]] || return 1
+  actual=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$pid/stat" 2>/dev/null || true)
+  [[ -n "$actual" && "$actual" == "$expected" && "$(proc_state "$pid")" != Z ]]
+}
+
+member_alive() {
+  local file=$1 pid start
+  [[ -s "$file" ]] || return 1
+  read -r pid start <"$file"
+  identity_alive "$pid" "$start"
+}
+
+scope_members_alive() {
+  local file
+  for file in "$root"/systemd-pids.txt "$root"/systemd-pids.txt.child "$root"/systemd-pids.txt.grandchild; do
+    member_alive "$file" && return 0
+  done
+  return 1
+}
 
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
-  if [[ -z "$worker_group" && -s "$root/pids.txt.group" ]]; then
-    worker_group=$(cat "$root/pids.txt.group" 2>/dev/null || true)
+  if [[ -n "$process_unit" ]]; then
+    if systemctl --user is-active --quiet "$process_unit" 2>/dev/null; then
+      if ! systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1; then
+        systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
+      fi
+    fi
+    for _ in $(seq 1 60); do
+      systemctl --user is-active --quiet "$process_unit" 2>/dev/null || break
+      sleep .05
+    done
+    if systemctl --user is-active --quiet "$process_unit" 2>/dev/null; then
+      echo 'UNRECOVERED: transient systemd service remains active after bounded cleanup' >&2
+      scope_cleanup_failed=1
+    fi
   fi
-  if [[ "$worker_group" =~ ^[0-9]+$ ]]; then
-    kill -KILL -- "-$worker_group" 2>/dev/null || true
+  if scope_members_alive; then
+    echo 'UNRECOVERED: a recorded transient-service process identity remains alive' >&2
+    scope_cleanup_failed=1
   fi
-  if [[ -n "$worker_group" ]]; then
-    [[ -z "$worker_pid" ]] || wait "$worker_pid" 2>/dev/null || true
-  fi
-  if [[ -n "$scope_unit" ]] && systemctl --user show "$scope_unit" >/dev/null 2>&1; then
-    systemctl --user kill --kill-whom=all --signal=SIGKILL "$scope_unit" >/dev/null 2>&1 || true
-  fi
-  [[ -z "$scope_launcher_pid" ]] || wait "$scope_launcher_pid" 2>/dev/null || true
   [[ -z "$endpoint_pid" ]] || { kill "$endpoint_pid" 2>/dev/null || true; wait "$endpoint_pid" 2>/dev/null || true; }
-  rm -rf -- "$root"
+  if (( scope_cleanup_failed == 0 )); then
+    rm -rf -- "$root"
+  else
+    echo 'UNRECOVERED: temporary service/process may remain; fixture retained for human cleanup' >&2
+    rc=1
+  fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -208,237 +244,144 @@ fi
 
 echo '== Process-tree stop and collection =='
 cat >"$root/tree.py" <<'PY'
-import os, signal, subprocess, sys, time
-pidfile = sys.argv[1]
-if len(sys.argv) > 2 and sys.argv[2] == 'worker':
-    def stop_worker(signum, frame):
-        if os.getpgrp() == os.getpid():
-            try: os.killpg(os.getpgrp(), signal.SIGKILL)
-            except ProcessLookupError: pass
-        raise SystemExit(128 + signum)
-    signal.signal(signal.SIGINT, stop_worker)
-    signal.signal(signal.SIGTERM, stop_worker)
-    open(pidfile + '.group', 'w').write(str(os.getpgrp()))
-    child = os.fork()
-    if child == 0:
-        grandchild = os.fork()
-        if grandchild == 0:
-            open(pidfile + '.grandchild', 'w').write(str(os.getpid()))
-            while True: time.sleep(10)
-        open(pidfile + '.child', 'w').write(str(os.getpid()))
-        while True: time.sleep(10)
-    open(pidfile, 'w').write(f'{os.getpid()} {child}')
+import os, sys, time
+prefix = sys.argv[1]
+def publish(path):
+    with open(path, 'w') as f: f.write(f'{os.getpid()} {open("/proc/self/stat").read().split(") ", 1)[1].split()[19]}\n')
+publish(prefix)
+child = os.fork()
+if child == 0:
+    publish(prefix + '.child')
+    grandchild = os.fork()
+    if grandchild == 0:
+        publish(prefix + '.grandchild')
     while True: time.sleep(10)
-
-worker = subprocess.Popen([sys.executable, __file__, pidfile, 'worker'], start_new_session=True)
-group = worker.pid
-open(pidfile + '.group', 'w').write(str(group))
-def stop_controller(signum, frame):
-    try: os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError: pass
-    raise SystemExit(128 + signum)
-signal.signal(signal.SIGINT, stop_controller)
-signal.signal(signal.SIGTERM, stop_controller)
-try:
-    deadline = time.monotonic() + 3
-    while not os.path.exists(pidfile) and time.monotonic() < deadline: time.sleep(.02)
-    if not os.path.exists(pidfile): raise SystemExit('worker did not publish its pid tree')
-    deadline = time.monotonic() + 3
-    pids = []
-    while time.monotonic() < deadline:
-        try:
-            pids = [int(p) for p in open(pidfile).read().split()]
-            pids.append(int(open(pidfile + '.grandchild').read()))
-            if len(pids) == 3: break
-        except (ValueError, OSError): pids = []
-        time.sleep(.02)
-    if len(pids) != 3 or pids[0] != worker.pid:
-        raise SystemExit(f'invalid worker pid tree: observed {len(pids)} pids')
-    os.kill(worker.pid, signal.SIGKILL)
-    worker.wait(timeout=3)
-    time.sleep(.15)
-    alive_after_parent = []
-    for pid in pids[1:]:
-        try:
-            state = open(f'/proc/{pid}/stat').read().split(') ', 1)[1][0]
-            if state != 'Z': alive_after_parent.append(pid)
-        except FileNotFoundError: pass
-    print(f'children still running after parent SIGKILL: {len(alive_after_parent)}')
-    try: os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError: pass
-    deadline = time.monotonic() + 3
-    remaining = []
-    while time.monotonic() < deadline:
-        remaining = []
-        for pid in pids[1:]:
-            try:
-                state = open(f'/proc/{pid}/stat').read().split(') ', 1)[1][0]
-                if state != 'Z': remaining.append(pid)
-            except FileNotFoundError: pass
-        if not remaining: break
-        time.sleep(.05)
-    zombies = []
-    for pid in pids[1:]:
-        try:
-            state = open(f'/proc/{pid}/stat').read().split(') ', 1)[1][0]
-            if state == 'Z': zombies.append(pid)
-        except FileNotFoundError: pass
-    print(f'child/grandchild non-zombie processes after owned process-group SIGKILL: {len(remaining)}')
-    print(f'child/grandchild zombies still visible after stop: {len(zombies)}')
-    print('direct worker wait/reap: PASS; grandchildren are not waitable by this controller')
-    if remaining: raise SystemExit('owned process group retained running descendants')
-finally:
-    try: os.killpg(group, signal.SIGKILL)
-    except ProcessLookupError: pass
-    try: worker.wait(timeout=3)
-    except subprocess.TimeoutExpired: worker.kill(); worker.wait()
+while True: time.sleep(10)
 PY
-python3 "$root/tree.py" "$root/pids.txt" &
-worker_pid=$!
-for _ in $(seq 1 150); do
-  if [[ -s "$root/pids.txt.group" ]]; then
-    worker_group=$(cat "$root/pids.txt.group")
-    break
-  fi
-  if ! kill -0 "$worker_pid" 2>/dev/null; then break; fi
-  sleep .02
-done
-if [[ ! "$worker_group" =~ ^[0-9]+$ ]]; then
-  wait "$worker_pid" || true
-  worker_pid=''
-  echo 'process-group probe: FAIL (worker group was not published)' >&2
-  exit 1
-fi
-wait "$worker_pid"
-worker_pid=''
-worker_group=''
-rm -f "$root/pids.txt.group"
-
-echo '== systemd transient-scope cleanup =='
+echo 'PID identities are observations only; signals target one unique transient systemd service.'
 if systemctl --user show -p ControlGroup >/dev/null 2>&1; then
-  scope_unit="ordior-os-isolation-${BASHPID}-${RANDOM}.scope"
+  process_unit="ordior-os-isolation-${BASHPID}-${RANDOM}.service"
   scope_pids="$root/systemd-pids.txt"
-  systemd-run --user --scope --unit "$scope_unit" --quiet \
-    python3 "$root/tree.py" "$scope_pids" worker >/dev/null 2>&1 &
-  scope_launcher_pid=$!
-  for _ in $(seq 1 150); do
-    if [[ -s "$scope_pids" && -s "$scope_pids.grandchild" ]]; then break; fi
-    if ! kill -0 "$scope_launcher_pid" 2>/dev/null; then break; fi
-    sleep .02
-  done
-  if [[ -s "$scope_pids" && -s "$scope_pids.grandchild" ]]; then
-    scope_worker=$(awk '{print $1}' "$scope_pids")
-    kill -TERM "$scope_worker"
-    sleep .05
-    kill -0 "$BASHPID"
-    echo 'scoped worker SIGTERM: caller stayed alive'
-  fi
-  if [[ -s "$scope_pids" && -s "$scope_pids.grandchild" ]] && \
-    systemctl --user kill --kill-whom=all --signal=SIGKILL "$scope_unit" >/dev/null 2>&1; then
-    wait "$scope_launcher_pid" 2>/dev/null || true
-    scope_launcher_pid=''
-    deadline=$((SECONDS + 3))
-    remaining=1
-    while (( SECONDS < deadline )); do
-      remaining=0
-      for pid in $(cat "$scope_pids" "$scope_pids.grandchild"); do
-        state=$(awk '{sub(/^.*\\) /, ""); print substr($0, 1, 1)}' "/proc/$pid/stat" 2>/dev/null || true)
-        [[ -z "$state" || "$state" == Z ]] || remaining=$((remaining + 1))
-      done
-      (( remaining == 0 )) && break
-      sleep .05
+  if systemd-run --user --no-block --unit "$process_unit" --collect --quiet python3 "$root/tree.py" "$scope_pids" >/dev/null 2>&1; then
+    for _ in $(seq 1 150); do
+      [[ -s "$scope_pids" && -s "$scope_pids.child" && -s "$scope_pids.grandchild" ]] && break
+      systemctl --user show "$process_unit" >/dev/null 2>&1 || { sleep .02; continue; }
+      sleep .02
     done
-    if (( remaining == 0 )); then
-      echo 'transient scope SIGKILL: PASS (worker, child, and grandchild no longer running)'
+    if [[ -s "$scope_pids" && -s "$scope_pids.child" && -s "$scope_pids.grandchild" ]]; then
+      if ! systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1; then
+        echo 'service-wide stop: UNRECOVERED (systemd rejected kill)' >&2
+        systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
+      fi
+      for _ in $(seq 1 60); do
+        scope_members_alive || break
+        sleep .05
+      done
+      if scope_members_alive; then
+        echo 'service-wide stop: UNRECOVERED (recorded process identity still alive)' >&2
+        scope_cleanup_failed=1
+      else
+        echo 'transient service stop and process identity check: PASS'
+      fi
     else
-      echo "transient scope SIGKILL: FAIL ($remaining descendants still running)"
-      exit 1
+      echo 'transient service test: UNAVAILABLE (worker identities were not published)'
+      systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1 || {
+        systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
+      }
     fi
   else
-    echo 'transient scope test: UNAVAILABLE (scope start or cgroup kill was denied)'
+    echo 'transient service test: NOT RUN (systemd-run could not start)'
   fi
-  if [[ -n "$scope_launcher_pid" ]]; then
-    systemctl --user kill --kill-whom=all --signal=SIGKILL "$scope_unit" >/dev/null 2>&1 || true
-    wait "$scope_launcher_pid" 2>/dev/null || true
-    scope_launcher_pid=''
-  fi
-  scope_unit=''
 else
-  echo 'transient scope test: NOT RUN (user systemd manager unavailable)'
+  echo 'transient service test: NOT RUN (user systemd manager unavailable)'
 fi
 
 echo '== Local network endpoint controls =='
 cat >"$root/endpoint.py" <<'PY'
 import socket, sys
-try: s = socket.socket()
+try:
+    server = socket.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(4)
+    with open(sys.argv[1], 'w') as f: f.write(str(server.getsockname()[1]))
 except OSError as e:
-    open(sys.argv[1] + '.error', 'w').write(f'{type(e).__name__} errno={e.errno}')
+    with open(sys.argv[1] + '.error', 'w') as f: f.write(f'{type(e).__name__} errno={e.errno}')
     raise SystemExit(1)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-try: s.bind(('127.0.0.1', 0))
-except OSError as e:
-    open(sys.argv[1] + '.error', 'w').write(f'{type(e).__name__} errno={e.errno}')
-    raise SystemExit(1)
-s.listen(1)
-open(sys.argv[1], 'w').write(str(s.getsockname()[1]))
-for _ in range(2):
-    s.settimeout(2)
-    try: c, _ = s.accept()
+for _ in range(3):
+    server.settimeout(3)
+    try: client, _ = server.accept()
     except TimeoutError: break
-    c.recv(128); c.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nprobe\n'); c.close()
-s.close()
+    client.recv(256)
+    client.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nprobe\n')
+    client.close()
+server.close()
 PY
+cat >"$root/network-client.py" <<'PY'
+import errno, socket, sys
+print('PROBE_STARTED', flush=True)
+try:
+    with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1): pass
+except OSError as e:
+    print(f'CONNECT_ERROR:{e.errno}', flush=True)
+    raise SystemExit(0 if e.errno in (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH) else 3)
+print('CONNECTED', flush=True)
+PY
+host_request() {
+  python3 - "$1" <<'PY'
+import socket, sys
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1) as s:
+    s.sendall(b'GET / HTTP/1.0\r\n\r\n')
+    if b'probe' not in s.recv(128): raise SystemExit(1)
+PY
+}
 if python3 "$root/endpoint.py" "$root/port" >/dev/null 2>&1 & then
   endpoint_pid=$!
-  for _ in $(seq 1 100); do [[ -s "$root/port" ]] && break; sleep .01; done
+  for _ in $(seq 1 100); do [[ -s "$root/port" || -s "$root/port.error" ]] && break; sleep .01; done
   if [[ -s "$root/port" ]]; then
     port=$(cat "$root/port")
-    endpoint_ready=0
-    if python3 - "$port" <<'PY'
-import socket, sys
-s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1)
-s.sendall(b'GET / HTTP/1.0\r\n\r\n'); data=s.recv(128); s.close()
-raise SystemExit(0 if b'probe' in data else 1)
-PY
-    then
-    endpoint_ready=1
-    echo 'loopback positive control: PASS (synthetic endpoint only)'
-    else
-      echo 'loopback positive control: DENIED by environment'
-      kill "$endpoint_pid" 2>/dev/null || true; wait "$endpoint_pid" 2>/dev/null || true; endpoint_pid=''
-    fi
-    if [[ "$endpoint_ready" == 1 && "$file_sandbox" == 1 ]] && bwrap --unshare-user --unshare-pid --unshare-net --die-with-parent \
-      --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
-      --symlink usr/bin /bin --dev /dev --proc /proc --tmpfs /tmp \
-      /usr/bin/python3 -c 'import socket' >/dev/null 2>&1; then
-      if bwrap --unshare-user --unshare-pid --unshare-net --die-with-parent \
-        --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
-        --symlink usr/bin /bin --dev /dev --proc /proc --tmpfs /tmp \
-        /usr/bin/python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1", int(sys.argv[1])), .5); s.close()' "$port" \
-        >/dev/null 2>&1; then
-        echo 'isolated loopback negative control: FAIL (endpoint was reachable)'
-        exit 1
+    if host_request "$port"; then
+      echo 'loopback positive control before isolated attempt: PASS (synthetic endpoint)'
+      if [[ "$file_sandbox" == 1 ]]; then
+        set +e
+        network_result=$(bwrap --unshare-user --unshare-pid --unshare-net --die-with-parent \
+          --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
+          --symlink usr/bin /bin --dev /dev --proc /proc --tmpfs /tmp \
+          --ro-bind "$root/network-client.py" /network-client.py \
+          /usr/bin/python3 /network-client.py "$port" 2>&1)
+        network_rc=$?
+        set -e
+        if [[ "$network_result" == *'PROBE_STARTED'* && "$network_result" == *'CONNECT_ERROR:'* ]]; then
+          error_number=${network_result##*CONNECT_ERROR:}
+          if [[ "$network_rc" == 0 && "$error_number" =~ ^(101|111|113)$ ]]; then
+            network_class=denied
+          else
+            network_class=unexpected
+          fi
+        elif [[ "$network_result" == *'CONNECTED'* ]]; then
+          network_class=connected
+        else
+          network_class=notrun
+        fi
+        if host_request "$port"; then
+          echo 'loopback positive control after isolated attempt: PASS (same endpoint)'
+          case "$network_class" in
+            denied) echo "isolated endpoint connection: DENIED (probe observed errno $error_number)" ;;
+            connected) echo 'isolated endpoint connection: FAIL (synthetic endpoint was reachable)'; exit 1 ;;
+            unexpected) echo "isolated endpoint connection: FAIL (unexpected client result; rc=$network_rc)"; exit 1 ;;
+            *) echo "isolated endpoint connection: NOT RUN (bwrap or client failed before probe marker; rc=$network_rc)" ;;
+          esac
+        else
+          echo 'isolated endpoint connection: NOT RUN (same endpoint positive control failed after attempt)'
+        fi
       else
-        echo 'isolated loopback negative control: DENIED (synthetic endpoint unreachable)'
+        echo 'isolated endpoint connection: NOT RUN (file sandbox prerequisites unavailable)'
       fi
-    elif [[ "$endpoint_ready" == 1 ]]; then
-      echo 'isolated loopback negative control: NOT RUN (sandbox prerequisites unavailable)'
+      wait "$endpoint_pid" 2>/dev/null || true; endpoint_pid=''
     else
-      echo 'isolated loopback negative control: NOT RUN (host positive control failed)'
+      echo 'network endpoint: NOT RUN (host positive control failed before isolation attempt)'
     fi
-    wait "$endpoint_pid" 2>/dev/null || true; endpoint_pid=''
   else
-    printf 'loopback endpoint: UNAVAILABLE (%s)\n' "$(cat "$root/port.error" 2>/dev/null || echo server could not start)"
-    if [[ "$file_sandbox" == 1 ]]; then
-      if bwrap --unshare-user --unshare-net --die-with-parent \
-        --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 \
-        --symlink usr/bin /bin --dev /dev --proc /proc --tmpfs /tmp \
-        /bin/sh -c 'true' >/dev/null 2>&1; then
-        echo 'network namespace creation: PASS (endpoint access still untested)'
-      else
-        echo 'network namespace creation: DENIED'
-      fi
-    fi
+    printf 'loopback endpoint: UNAVAILABLE (%s)\n' "$(cat "$root/port.error" 2>/dev/null || echo server did not publish a port)"
   fi
 else
   echo 'loopback endpoint: UNAVAILABLE (server could not start)'
