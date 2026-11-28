@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -43,6 +44,13 @@ type streamLine struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-permission-hook" {
+		if err := runPermissionHook(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "permission-hook:", err)
+			_ = writePermissionDecision(os.Stdout, "deny", "permission hook failed")
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "claude-code:", err)
 		if errors.Is(err, errInterrupted) {
@@ -61,19 +69,39 @@ func run() error {
 	prompt := flag.String("prompt", "Reply with exactly: claude-code-ok", "single-turn prompt")
 	resumeID := flag.String("resume", "", "resume an existing session ID")
 	allowedTools := flag.String("allowed-tools", "", "tools to allow without prompting")
-	permissionMCPConfig := flag.String("permission-mcp-config", "", "explicit MCP config for opt-in permission prompt verification")
-	permissionPromptTool := flag.String("permission-prompt-tool", "", "full MCP tool name for opt-in permission prompt verification")
+	permissionHookTest := flag.Bool("permission-hook-test", false, "run the temporary PermissionRequest hook verification")
 	streamInput := flag.Bool("stream-input", false, "read user messages from stdin as stream-json")
 	timeout := flag.Duration("timeout", 3*time.Minute, "overall operation timeout")
 	interruptAfter := flag.Duration("interrupt-after", 0, "send SIGINT after this delay")
 	killAfter := flag.Duration("kill-after", 0, "kill the CLI after this delay (abnormal-exit verification)")
 	flag.Parse()
-	args, err := commandArgs(*prompt, *resumeID, *allowedTools, *permissionMCPConfig, *permissionPromptTool, *streamInput)
-	if err != nil {
-		return err
-	}
 	if *interruptAfter > 0 && *killAfter > 0 {
 		return errors.New("-interrupt-after and -kill-after cannot be combined")
+	}
+	if *permissionHookTest && (*allowedTools != "" || *streamInput || *resumeID != "") {
+		return errors.New("-permission-hook-test cannot be combined with allowed-tools, stream-input, or resume options")
+	}
+	var args []string
+	permissionTarget := ""
+	if *permissionHookTest {
+		var cleanup func()
+		var err error
+		args, permissionTarget, cleanup, err = permissionHookTestArgs()
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_, statErr := os.Stat(permissionTarget)
+			fmt.Fprintf(os.Stderr, "permission_test: target_created=%t\n", statErr == nil)
+			cleanup()
+		}()
+		*prompt = "Run exactly this Bash command once, then stop: touch " + permissionTarget
+	} else {
+		var err error
+		args, err = commandArgs(*prompt, *resumeID, *allowedTools, *streamInput)
+		if err != nil {
+			return err
+		}
 	}
 
 	ctx, timeoutCancel := context.WithTimeout(context.Background(), *timeout)
@@ -201,25 +229,11 @@ func configureStdin(cmd *exec.Cmd, streamInput bool, stdin io.Reader) {
 	cmd.Stdin = strings.NewReader("")
 }
 
-func commandArgs(prompt, resumeID, allowedTools, permissionMCPConfig, permissionPromptTool string, streamInput bool) ([]string, error) {
+func commandArgs(prompt, resumeID, allowedTools string, streamInput bool) ([]string, error) {
 	args := []string{"--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk", "--permission-prompts", "none"}
+	args = append([]string{"--safe-mode"}, args...)
 	if !streamInput {
 		args = append(args, prompt)
-	}
-	if (permissionMCPConfig == "") != (permissionPromptTool == "") {
-		return nil, errors.New("-permission-mcp-config and -permission-prompt-tool must be used together")
-	}
-	if permissionMCPConfig != "" && allowedTools != "" {
-		return nil, errors.New("-allowed-tools cannot be combined with permission prompt verification")
-	}
-	if permissionMCPConfig == "" {
-		args = append([]string{"--safe-mode"}, args...)
-	} else {
-		// Restricted mode skips user/project/local settings; strict MCP mode loads only this explicit host.
-		args = []string{"--restricted", "--strict-mcp-config", "--mcp-config", permissionMCPConfig, "--tools", "Bash,Read", "--permission-mode", "default", "--permission-prompt-tool", permissionPromptTool, "--permission-prompts", "host", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
-		if !streamInput {
-			args = append(args, prompt)
-		}
 	}
 	if streamInput {
 		args = append(args, "--input-format", "stream-json")
@@ -231,6 +245,184 @@ func commandArgs(prompt, resumeID, allowedTools, permissionMCPConfig, permission
 		args = append(args, "--resume", resumeID)
 	}
 	return args, nil
+}
+
+type permissionHookSettings struct {
+	Hooks map[string][]permissionHookGroup `json:"hooks"`
+}
+
+type permissionHookGroup struct {
+	Matcher string                `json:"matcher"`
+	Hooks   []permissionHookEntry `json:"hooks"`
+}
+
+type permissionHookEntry struct {
+	Type    string   `json:"type"`
+	Command string   `json:"command"`
+	Args    []string `json:"args"`
+	Timeout int      `json:"timeout"`
+}
+
+func permissionHookTestArgs() ([]string, string, func(), error) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-")
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("create temporary permission test directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tempDir) }
+	if err := os.Chmod(tempDir, 0o700); err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("secure temporary permission test directory: %w", err)
+	}
+	target := filepath.Join(tempDir, "approved.txt")
+	settingsPath := filepath.Join(tempDir, "settings.json")
+	hookExecutable, err := os.Executable()
+	if err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("locate permission hook executable: %w", err)
+	}
+	settings := permissionHookSettings{
+		Hooks: map[string][]permissionHookGroup{
+			"PermissionRequest": {
+				{
+					Matcher: "Bash",
+					Hooks: []permissionHookEntry{{
+						Type: "command", Command: hookExecutable,
+						Args:    []string{"-permission-hook", "-approval-target", target, "-approval-timeout", (10 * time.Second).String()},
+						Timeout: 15_000,
+					}},
+				},
+			},
+		},
+	}
+	file, err := os.OpenFile(settingsPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		cleanup()
+		return nil, "", nil, fmt.Errorf("create temporary permission settings: %w", err)
+	}
+	encodeErr := json.NewEncoder(file).Encode(settings)
+	closeErr := file.Close()
+	if encodeErr != nil || closeErr != nil {
+		cleanup()
+		return nil, "", nil, errors.Join(encodeErr, closeErr)
+	}
+	args := []string{
+		"--restricted",
+		"--settings", settingsPath,
+		"--strict-mcp-config",
+		"--tools", "Bash",
+		"--permission-mode", "default",
+		"--permission-prompts", "none",
+		"--print",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--include-partial-messages",
+		"Run exactly this Bash command once, then stop: touch " + shellQuote(target),
+	}
+	return args, target, cleanup, nil
+}
+
+type permissionRequest struct {
+	HookEventName string `json:"hook_event_name"`
+	ToolName      string `json:"tool_name"`
+	ToolInput     struct {
+		Command string `json:"command"`
+	} `json:"tool_input"`
+}
+
+func runPermissionHook(args []string) error {
+	flags := flag.NewFlagSet("permission-hook", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	target := flags.String("approval-target", "", "the only approved temporary file")
+	timeout := flags.Duration("approval-timeout", 10*time.Second, "human response timeout")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if !validPermissionTarget(*target) {
+		return writePermissionDecision(os.Stdout, "deny", "invalid temporary approval target")
+	}
+	input, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return writePermissionDecision(os.Stdout, "deny", "could not read permission request")
+	}
+	request, err := parsePermissionRequest(input, *target)
+	if err != nil {
+		return writePermissionDecision(os.Stdout, "deny", err.Error())
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return writePermissionDecision(os.Stdout, "deny", "human terminal unavailable; denied")
+	}
+	defer tty.Close()
+	fmt.Fprintf(tty, "\nClaude requests this one-time operation:\n  %s\nAllow? Type y or n (timeout %s; default deny): ", request.ToolInput.Command, *timeout)
+	answer, timedOut := readApprovalAnswer(tty, *timeout)
+	if timedOut {
+		fmt.Fprintln(tty, "\nNo response; denied.")
+		return writePermissionDecision(os.Stdout, "deny", "human response timed out")
+	}
+	if strings.EqualFold(strings.TrimSpace(answer), "y") {
+		fmt.Fprintln(tty, "Allowed once.")
+		return writePermissionDecision(os.Stdout, "allow", "")
+	}
+	fmt.Fprintln(tty, "Denied.")
+	return writePermissionDecision(os.Stdout, "deny", "human denied the operation")
+}
+
+func validPermissionTarget(target string) bool {
+	return target != "" && filepath.IsAbs(target) && filepath.Base(target) == "approved.txt" && strings.HasPrefix(filepath.Base(filepath.Dir(target)), "ordior-permission-")
+}
+
+func parsePermissionRequest(input []byte, target string) (permissionRequest, error) {
+	var request permissionRequest
+	if !validPermissionTarget(target) {
+		return permissionRequest{}, errors.New("invalid temporary approval target")
+	}
+	if err := json.Unmarshal(input, &request); err != nil {
+		return permissionRequest{}, errors.New("invalid permission request")
+	}
+	if request.HookEventName != "PermissionRequest" || request.ToolName != "Bash" || request.ToolInput.Command != "touch "+shellQuote(target) {
+		return permissionRequest{}, errors.New("request did not match the one-time test operation")
+	}
+	return request, nil
+}
+
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func readApprovalAnswer(input io.Reader, timeout time.Duration) (string, bool) {
+	answer := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(input).ReadString('\n')
+		answer <- line
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case line := <-answer:
+		return line, false
+	case <-timer.C:
+		return "", true
+	}
+}
+
+func writePermissionDecision(output io.Writer, behavior, message string) error {
+	if behavior != "allow" && behavior != "deny" {
+		behavior = "deny"
+		message = "invalid permission hook decision"
+	}
+	response := struct {
+		HookSpecificOutput struct {
+			HookEventName string `json:"hookEventName"`
+			Decision      struct {
+				Behavior string `json:"behavior"`
+				Message  string `json:"message,omitempty"`
+			} `json:"decision"`
+		} `json:"hookSpecificOutput"`
+	}{}
+	response.HookSpecificOutput.HookEventName = "PermissionRequest"
+	response.HookSpecificOutput.Decision.Behavior = behavior
+	response.HookSpecificOutput.Decision.Message = message
+	return json.NewEncoder(output).Encode(response)
 }
 
 func finishRun(interruptRequested, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {

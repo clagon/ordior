@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestReadStreamCapturesSessionAndResult(t *testing.T) {
@@ -123,37 +124,20 @@ func TestSummarizeRateLimitHandlesMissingAndUnknownShapes(t *testing.T) {
 	}
 }
 
-func TestCommandArgsSelectSafeOrExplicitPermissionMode(t *testing.T) {
-	defaultArgs, err := commandArgs("prompt", "", "", "", "", false)
+func TestCommandArgsSelectSafeDenyMode(t *testing.T) {
+	defaultArgs, err := commandArgs("prompt", "", "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !containsArg(defaultArgs, "--safe-mode") || !containsArg(defaultArgs, "--permission-prompts") || !containsArg(defaultArgs, "none") {
 		t.Fatalf("default args do not retain safe deny mode: %v", defaultArgs)
 	}
-	permissionArgs, err := commandArgs("ignored-prompt", "", "", "/tmp/explicit-mcp.json", "mcp__permissions__approve", true)
+	streamArgs, err := commandArgs("must-not-be-positional", "", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"--restricted", "--strict-mcp-config", "/tmp/explicit-mcp.json", "--permission-prompt-tool", "mcp__permissions__approve", "host", "--input-format", "stream-json"} {
-		if !containsArg(permissionArgs, expected) {
-			t.Fatalf("permission args missing %q: %v", expected, permissionArgs)
-		}
-	}
-	if containsArg(permissionArgs, "--safe-mode") || containsArg(permissionArgs, "none") || containsArg(permissionArgs, "prompt") {
-		t.Fatalf("permission args unexpectedly disable MCP prompts: %v", permissionArgs)
-	}
-	if !containsArg(permissionArgs, "--input-format") {
-		t.Fatalf("stream-json input format is missing: %v", permissionArgs)
-	}
-	if !containsArg(permissionArgs, "stream-json") {
-		t.Fatalf("stream-json input mode is missing: %v", permissionArgs)
-	}
-	if _, err := commandArgs("prompt", "", "", "/tmp/explicit-mcp.json", "", false); err == nil {
-		t.Fatal("incomplete permission MCP config unexpectedly accepted")
-	}
-	if _, err := commandArgs("prompt", "", "Bash(*)", "/tmp/explicit-mcp.json", "mcp__permissions__approve", false); err == nil {
-		t.Fatal("allow rules unexpectedly bypassed permission verification")
+	if containsArg(streamArgs, "must-not-be-positional") || !containsArg(streamArgs, "--input-format") || !containsArg(streamArgs, "stream-json") {
+		t.Fatalf("stream input args = %v", streamArgs)
 	}
 }
 
@@ -170,6 +154,154 @@ func TestConfigureStdinForwardsOnlyInStreamMode(t *testing.T) {
 	}
 }
 
+func TestPermissionHookAcceptsOnlyExactTemporaryTouchRequest(t *testing.T) {
+	target := filepath.Join(os.TempDir(), "ordior-permission-test's", "approved.txt")
+	command := "touch " + shellQuote(target)
+	commandJSON, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":` + string(commandJSON) + `}}`
+	request, err := parsePermissionRequest([]byte(valid), target)
+	if err != nil || request.ToolInput.Command != command {
+		t.Fatalf("parsePermissionRequest() = (%#v, %v), want exact test request", request, err)
+	}
+	for _, test := range []struct {
+		name   string
+		input  string
+		target string
+	}{
+		{name: "wrong event", input: strings.Replace(valid, "PermissionRequest", "PreToolUse", 1), target: target},
+		{name: "wrong tool", input: strings.Replace(valid, `"Bash"`, `"Write"`, 1), target: target},
+		{name: "extra command", input: strings.Replace(valid, commandJSONString(t, command), commandJSONString(t, command+" && whoami"), 1), target: target},
+		{name: "different target", input: valid, target: filepath.Join(os.TempDir(), "ordior-permission-other", "approved.txt")},
+		{name: "malformed input", input: `{`, target: target},
+		{name: "outside temporary test directory", input: valid, target: filepath.Join(t.TempDir(), "approved.txt")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := parsePermissionRequest([]byte(test.input), test.target); err == nil {
+				t.Fatal("untrusted permission request was accepted")
+			}
+		})
+	}
+}
+
+func commandJSONString(t *testing.T, command string) string {
+	t.Helper()
+	encoded, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func TestPermissionHookDecisionOutputIsOneTimeAllowOrDeny(t *testing.T) {
+	for _, behavior := range []string{"allow", "deny"} {
+		t.Run(behavior, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := writePermissionDecision(&output, behavior, "test response"); err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				HookSpecificOutput struct {
+					HookEventName string `json:"hookEventName"`
+					Decision      struct {
+						Behavior string `json:"behavior"`
+						Message  string `json:"message"`
+					} `json:"decision"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal(output.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.HookSpecificOutput.HookEventName != "PermissionRequest" || response.HookSpecificOutput.Decision.Behavior != behavior {
+				t.Fatalf("permission response = %s", output.String())
+			}
+		})
+	}
+	var output bytes.Buffer
+	if err := writePermissionDecision(&output, "unexpected", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"behavior":"deny"`) {
+		t.Fatalf("invalid behavior did not fail closed: %s", output.String())
+	}
+}
+
+func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		input    string
+		timeout  time.Duration
+		wantText string
+		wantWait bool
+	}{
+		{name: "allow", input: "y\n", timeout: time.Second, wantText: "y\n"},
+		{name: "deny", input: "n\n", timeout: time.Second, wantText: "n\n"},
+		{name: "unexpected input", input: "always\n", timeout: time.Second, wantText: "always\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			answer, timedOut := readApprovalAnswer(strings.NewReader(test.input), test.timeout)
+			if answer != test.wantText || timedOut != test.wantWait {
+				t.Fatalf("readApprovalAnswer() = (%q, %t)", answer, timedOut)
+			}
+		})
+	}
+	reader, writer := io.Pipe()
+	answer, timedOut := readApprovalAnswer(reader, time.Millisecond)
+	_ = reader.Close()
+	_ = writer.Close()
+	if answer != "" || !timedOut {
+		t.Fatalf("no response = (%q, %t), want timeout", answer, timedOut)
+	}
+}
+
+func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
+	args, target, cleanup, err := permissionHookTestArgs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := ""
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--settings" {
+			settingsPath = args[i+1]
+		}
+	}
+	if settingsPath == "" || !validPermissionTarget(target) {
+		cleanup()
+		t.Fatalf("temporary settings/target missing: %v, %q", args, target)
+	}
+	settingsBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	var settings permissionHookSettings
+	if err := json.Unmarshal(settingsBytes, &settings); err != nil {
+		cleanup()
+		t.Fatal(err)
+	}
+	entry := settings.Hooks["PermissionRequest"][0].Hooks[0]
+	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15_000 || !containsArg(entry.Args, target) {
+		cleanup()
+		t.Fatalf("temporary PermissionRequest hook = %#v", entry)
+	}
+	for _, expected := range []string{"--restricted", "--settings", settingsPath, "--strict-mcp-config", "--tools", "Bash", "--permission-mode", "default", "--permission-prompts", "none"} {
+		if !containsArg(args, expected) {
+			cleanup()
+			t.Fatalf("restricted CLI args missing %q: %v", expected, args)
+		}
+	}
+	if containsArg(args, "--safe-mode") {
+		cleanup()
+		t.Fatalf("permission hook test unexpectedly uses safe-mode: %v", args)
+	}
+	cleanup()
+	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary settings remain after cleanup: %v", err)
+	}
+}
+
 func TestStreamInputPassesTwoTurnsThroughOneProcess(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell fake CLI")
@@ -183,7 +315,7 @@ done
 	if err := os.WriteFile(fakeCLI, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	args, err := commandArgs("unused", "", "", "", "", true)
+	args, err := commandArgs("unused", "", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +411,7 @@ func TestReadStreamKeepsEveryResultAndUsesFinalResult(t *testing.T) {
 		})
 	}
 
-	args, err := commandArgs("must-not-be-positional", "", "", "", "", true)
+	args, err := commandArgs("must-not-be-positional", "", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
