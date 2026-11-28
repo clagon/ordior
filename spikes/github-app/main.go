@@ -23,13 +23,19 @@ const (
 )
 
 type options struct {
-	appID          int64
-	installationID int64
-	repository     string
-	privateKeyPath string
-	mode           string
-	outsideRepo    string
-	requestTimeout time.Duration
+	appID           int64
+	installationID  int64
+	pullRequest     int64
+	repository      string
+	protectedBranch string
+	privateKeyPath  string
+	mode            string
+	reviewEvent     string
+	expectedHead    string
+	confirmMerge    bool
+	confirmPush     bool
+	outsideRepo     string
+	requestTimeout  time.Duration
 }
 
 var commandContext = context.Background()
@@ -61,7 +67,13 @@ func run() (runErr error) {
 	flag.Int64Var(&opts.installationID, "installation-id", 0, "GitHub App installation ID")
 	flag.StringVar(&opts.repository, "repository", "", "single allowed repository (owner/name)")
 	flag.StringVar(&opts.privateKeyPath, "private-key", "", "path to the GitHub App PEM private key")
-	flag.StringVar(&opts.mode, "mode", "write", "verification mode: write, readonly, or scope")
+	flag.StringVar(&opts.mode, "mode", "write", "verification mode: write, readonly, scope, review, merge, or protected-push")
+	flag.StringVar(&opts.protectedBranch, "protected-branch", "", "disposable branch protected by the issue 9 ruleset")
+	flag.BoolVar(&opts.confirmPush, "confirm-protected-push", false, "confirm that direct push targets only an ordior-guard-* test branch")
+	flag.Int64Var(&opts.pullRequest, "pull-request", 0, "pull request number (review or merge mode)")
+	flag.StringVar(&opts.reviewEvent, "review-event", "APPROVE", "review event: APPROVE, COMMENT, or REQUEST_CHANGES")
+	flag.StringVar(&opts.expectedHead, "expected-head-sha", "", "expected pull request head SHA (merge mode)")
+	flag.BoolVar(&opts.confirmMerge, "confirm-merge", false, "confirm that merge mode targets a disposable verification pull request")
 	flag.StringVar(&opts.outsideRepo, "outside-repository", "", "private repository not installed for this app (scope mode)")
 	flag.DurationVar(&opts.requestTimeout, "request-timeout", 20*time.Second, "GitHub API request timeout")
 	flag.Parse()
@@ -117,6 +129,12 @@ func run() (runErr error) {
 		return verifyReadOnlyAccess(opts.repository, token.Token)
 	case "scope":
 		return verifyRepositoryScope(opts.repository, opts.outsideRepo, token.Token, opts.requestTimeout)
+	case "review":
+		return verifyPullRequestReview(opts.repository, opts.pullRequest, opts.reviewEvent, token.Token, opts.requestTimeout)
+	case "merge":
+		return verifyPullRequestMerge(opts.repository, opts.pullRequest, opts.expectedHead, token.Token, opts.requestTimeout)
+	case "protected-push":
+		return verifyProtectedBranchPush(opts.repository, opts.protectedBranch, token.Token)
 	default:
 		return errors.New("unsupported verification mode")
 	}
@@ -137,15 +155,30 @@ func validateOptions(opts options) error {
 	}
 	switch opts.mode {
 	case "write", "readonly":
-		if opts.outsideRepo != "" {
-			return errors.New("-outside-repository is only valid with -mode scope")
+		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush {
+			return errors.New("scope and pull request options cannot be used with this mode")
 		}
 	case "scope":
-		if !validRepository(opts.outsideRepo) || strings.EqualFold(opts.repository, opts.outsideRepo) {
+		if opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush || !validRepository(opts.outsideRepo) || strings.EqualFold(opts.repository, opts.outsideRepo) {
 			return errors.New("scope mode requires a different -outside-repository in owner/name form")
 		}
+	case "review":
+		if opts.outsideRepo != "" || opts.expectedHead != "" || opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush || opts.pullRequest <= 0 {
+			return errors.New("review mode requires -pull-request and does not accept merge or scope options")
+		}
+		if opts.reviewEvent != "APPROVE" && opts.reviewEvent != "COMMENT" && opts.reviewEvent != "REQUEST_CHANGES" {
+			return errors.New("-review-event must be APPROVE, COMMENT, or REQUEST_CHANGES")
+		}
+	case "merge":
+		if opts.outsideRepo != "" || opts.pullRequest <= 0 || !validHeadSHA(opts.expectedHead) || !opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush {
+			return errors.New("merge mode requires -pull-request, -expected-head-sha, and -confirm-merge")
+		}
+	case "protected-push":
+		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmMerge || !opts.confirmPush || !validProtectedBranch(opts.protectedBranch) {
+			return errors.New("protected-push mode requires -protected-branch matching ordior-guard-* and -confirm-protected-push")
+		}
 	default:
-		return errors.New("-mode must be write, readonly, or scope")
+		return errors.New("-mode must be write, readonly, scope, review, merge, or protected-push")
 	}
 	return nil
 }
@@ -165,9 +198,24 @@ func repositoryName(fullName string) string {
 }
 
 func permissionsForMode(mode string) map[string]string {
-	level := "write"
-	if mode != "write" {
-		level = "read"
+	switch mode {
+	case "write":
+		return map[string]string{"contents": "write", "issues": "write", "pull_requests": "write"}
+	case "review":
+		return map[string]string{"contents": "read", "pull_requests": "write"}
+	case "merge":
+		return map[string]string{"contents": "write", "pull_requests": "read"}
+	case "protected-push":
+		return map[string]string{"contents": "write", "issues": "read", "pull_requests": "read"}
 	}
+	level := "read"
 	return map[string]string{"contents": level, "issues": level, "pull_requests": level}
+}
+
+func validProtectedBranch(branch string) bool {
+	return regexp.MustCompile(`^ordior-guard-[A-Za-z0-9._-]+$`).MatchString(branch)
+}
+
+func validHeadSHA(sha string) bool {
+	return regexp.MustCompile(`^[A-Fa-f0-9]{40}$`).MatchString(sha)
 }
