@@ -94,28 +94,24 @@ endpoint_pid=''
 process_unit=''
 scope_cleanup_failed=0
 
-proc_state() {
-  awk '{sub(/^.*\) /, ""); print $1}' "/proc/$1/stat" 2>/dev/null || true
-}
-
-identity_alive() {
+identity_state() {
   local pid=$1 expected=$2 actual
   [[ "$pid" =~ ^[0-9]+$ && "$expected" =~ ^[0-9]+$ ]] || return 1
-  actual=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$pid/stat" 2>/dev/null || true)
-  [[ -n "$actual" && "$actual" == "$expected" && "$(proc_state "$pid")" != Z ]]
+  actual=$(awk -v expected="$expected" '{sub(/^.*\) /, ""); if ($20 == expected) print $1}' "/proc/$pid/stat" 2>/dev/null || true)
+  [[ -n "$actual" ]] && printf '%s\n' "$actual"
 }
 
-member_alive() {
+member_present() {
   local file=$1 pid start
   [[ -s "$file" ]] || return 1
   read -r pid start <"$file"
-  identity_alive "$pid" "$start"
+  identity_state "$pid" "$start" >/dev/null
 }
 
-scope_members_alive() {
+scope_members_present() {
   local file
   for file in "$root"/systemd-pids.txt "$root"/systemd-pids.txt.child "$root"/systemd-pids.txt.grandchild; do
-    member_alive "$file" && return 0
+    member_present "$file" && return 0
   done
   return 1
 }
@@ -138,8 +134,8 @@ cleanup() {
       scope_cleanup_failed=1
     fi
   fi
-  if scope_members_alive; then
-    echo 'UNRECOVERED: a recorded transient-service process identity remains alive' >&2
+  if scope_members_present; then
+    echo 'UNRECOVERED: a recorded transient-service process identity remains present' >&2
     scope_cleanup_failed=1
   fi
   [[ -z "$endpoint_pid" ]] || { kill "$endpoint_pid" 2>/dev/null || true; wait "$endpoint_pid" 2>/dev/null || true; }
@@ -274,11 +270,11 @@ if systemctl --user show -p ControlGroup >/dev/null 2>&1; then
         systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
       fi
       for _ in $(seq 1 60); do
-        scope_members_alive || break
+        scope_members_present || break
         sleep .05
       done
-      if scope_members_alive; then
-        echo 'service-wide stop: UNRECOVERED (recorded process identity still alive)' >&2
+      if scope_members_present; then
+        echo 'service-wide stop: UNRECOVERED (recorded process identity still present)' >&2
         scope_cleanup_failed=1
       else
         echo 'transient service stop and process identity check: PASS'
