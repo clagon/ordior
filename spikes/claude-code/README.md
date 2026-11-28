@@ -39,11 +39,11 @@ JSONL
 
 `SDKUserMessage`に沿うJSONL形式で実地検証し、前の応答を保持した2ターン、各ターンの`result`と`rate_limit_event`、stdin EOF後の`terminal: completed`を確認した。TTYから直接stdinを渡した場合はprint modeの入力不足エラーになったため、実地確認ではパイプ経由にする。これは人間が共有したClaude Code 2.1.330 / Linux amd64での結果であり、本turnの文書反映ではAPI要求を実行していない。
 
-### PermissionRequest Hookの実地結果と残作業
+### PermissionRequest Hookの実地結果
 
 `-permission-hook-test` は公式CLIの`PermissionRequest` command hook呼び出しと親プロセスへの応答通信を確認する検証経路である。開始時に0700一時ディレクトリ、0600 Unix socket、0600 settings JSONを作る。Hookは固定対象を検証した後、ランダムな要求IDとコマンドをSocketで親へ送り、同じIDの許可/拒否応答だけを受け取る。人間の入力は親プロセスがstdinから受け、Hookは端末を開かない。終了時にSocketと一時ディレクトリを削除する。
 
-このコマンドはClaude Codeのモデル要求を発生させるため、人間が実地確認するときだけ実行する。今回の実装・テストでは実APIを試していない。実地確認は次の手順で行う。
+このコマンドはClaude Codeのモデル要求を発生させる。人間がhead `d1657d4f09eacb02e9abc197ff75ed8db48ea697`で以下の手順を実行し、Socket経由で親プロセスに承認質問が表示されることを確認した。この文書更新で追加の実API試行は行っていない。
 
 ```sh
 cd spikes/claude-code
@@ -52,9 +52,17 @@ claude auth status
 GO111MODULE=off go run . -permission-hook-test -cli claude
 ```
 
-親プロセスの端末に固定の`touch`要求が表示されたら、`y`または`n`を入力してEnterを押す。`y`ではHookへ同じ要求IDの一回限りのallowが返り、`target_state=created`と成功resultを確認する。`n`ではdenyが返り、`target_state=absent`と`permission_denied`を確認する。入力せず10秒待つ場合もdeny・対象不在になる。設定・Socket・一時ファイルは終了時に削除される。まずdenyを確認し、その後にallowを確認する。予期しない操作が提案された場合は回答せず中断し、無理に再試行しない。
+全試験で承認前に対象ファイルが不在で、試験後は正常終了した。
 
-以下の境界を実装と回帰テストで固定している。Claude Codeでの実地確認は上記手順を人間が実行するまで未確認である。
+| 人間の応答 | Hookの判断 | 試験後の対象 | denials |
+| --- | --- | --- | ---: |
+| 許可 | `decision=allow` | `created` | 0 |
+| 拒否 | `decision=deny reason=human` | `absent` | 1 |
+| 無応答 | `decision=deny reason=timeout` | `absent` | 1 |
+
+再確認時は親プロセスの端末に表示される固定の`touch`要求だけに`y`または`n`を入力する。無応答は10秒後にdenyとなる。予期しない操作が提案された場合は回答せず中断し、無理に再試行しない。設定・Socket・一時ファイルは終了時に削除される。
+
+次の境界を実装と回帰テストで固定している。
 
 - `PreToolUse` HookはBash要求ごとに呼ばれ、テスト固有の`touch <専用パス>`との完全一致だけを通常の権限判断へ進める。それ以外のBash要求、不正JSON、Hook入力エラーはdenyする。CLIの作業ディレクトリも専用一時ディレクトリにする。
 - `PermissionRequest` HookはClaude Codeが権限判断を必要とした要求でのみ呼ばれる。親は要求ID・固定コマンド・対象ファイル不在を検証し、Hookは応答IDを照合する。親の質問に対する完全な`y`/`n`一行だけを、その接続の同じ要求IDへ一回返す。
@@ -62,11 +70,21 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 - 要求・応答は4KiB以内の単一改行終端JSONフレームとし、送信側の書き込み半閉鎖または接続終了まで読んでから検証する。不完全なEOF、余分な行、不正な末尾データ、上限超過、ID不一致、重複、不正要求、切断、timeout、Socket不在はdenyする。要求内の`decision`/`message`が空でなければ拒否し、その他の未知fieldは無視する。親は最初の要求への回答後に受付を閉じるため、並列要求や遅れた回答が別の要求に流れない。
 - これは同一ユーザー内の検証用通信路であり、0700/0600や要求IDは同一UIDのプロセスに対する強制的な認可境界ではない。OS隔離は#7、製品の認可・承認信頼境界は本体設計で扱う。認可が確立済みとは主張しない。
 - 停止・後片付けではlistenerを閉じるが、accept済み接続の読み取りやstdinの人間応答待ちは即時キャンセルしない。Socket接続全体の期限は12秒で、親のstdin応答待ちは10秒または残りSocket期限の短い方で終了し、回答受信後も期限到達済みならdenyする。このspikeでは停止時に最大12秒程度待つ場合があり、製品ではstdinとSocketのキャンセル連動が必要。
-- `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`に加え、両Hookの`onFailure: block`でprompt fallbackとHook起動失敗時の実行を防ぐ。Claudeの作業ディレクトリは一時設定とテスト対象だけを置く専用一時領域で、プロンプトも固定の一回の操作に限定する。管理ポリシーはCLI側で維持される。
+- `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`と両Hookの`onFailure: block`を設定する。Hook自体の全失敗経路で拒否が成立するかは未確認。Claudeの作業ディレクトリは一時設定とテスト対象だけを置く専用一時領域で、プロンプトも固定の一回の操作に限定する。管理ポリシーはCLI側で維持される。
 - Hook timeoutは公式契約どおり秒単位で設定する。Hook実行は15秒、親の応答待ちは10秒、Socket I/Oは応答待ちより長い期限とする。
-- 今回のテストは認証不要のローカルSocketで相関、明示判断、timeout、切断、後片付けを確認する。Claude Codeを使った人間によるallow/deny/無応答の実地確認は未実施である。
+- 認証不要のローカルテストで相関、明示判断、timeout、切断、後片付けを確認し、上記の人間によるallow/deny/無応答も実地確認した。専用のAskUserQuestion応答や全Hook失敗経路まで確認したものではない。
 
-`PermissionRequest`はtool使用の許可判断向けHookで、`AskUserQuestion`への回答を表すものではない。人間入力は上記のstream-json turnとして別に確認する。SDKの`canUseTool`は別候補だが、この検証では依存・ランタイムを追加しない。
+### MVP方針と未確認事項
+
+MVPではGoから公式Claude Code CLIを起動し、PermissionRequest HookとUnix Domain Socketで一回限りの操作承認を親プロセスへ転送する。Agent SDKは導入しない。通常の人間との質問・回答はCLIの対話とstream-jsonによる次ターン入力で行う。
+
+次の事項は未確認であり、このspikeの結果から利用可能とは判断しない。
+
+- `AskUserQuestion`専用の応答経路。通常の会話とstream-jsonの次ターン入力で代替する方針だが、専用応答自体は試していない。
+- ARM64実機でのCLI・Hook実行。GoのARM64クロスビルド報告はあるが、実機確認ではない。
+- 製品の認可境界。0700/0600のSocketと要求IDは同一UIDプロセス間の強制的な認可にならない。
+- キャンセル連動。停止時はaccept済み接続やstdin読み取りを即時キャンセルせず、Socket期限まで最大約12秒待つ場合がある。
+- Hook自体の全失敗経路。テストは一部の通信失敗を確認したもので、全起動失敗・異常終了経路を網羅していない。
 
 実行中の中断とプロセス異常終了は、次で再現できる。セッションIDが出力されてから停止し、再開可否を確認する。
 
@@ -89,10 +107,10 @@ GO111MODULE=off go run . -resume SESSION_ID -prompt 'Reply with exactly: resumed
 - SIGKILL後も同じsessionを再開できたが、sleep子プロセスが残った。プロセスツリーの回収はIssue #7へ引き継ぐ。
 - `rate_limit_event.rate_limit_info`から`status`、`resetsAt`、`rateLimitType`、`overageStatus`、`overageDisabledReason`、`isUsingOverage`、および`unifiedWindows.five_hour`/`seven_day`の`utilization`、`resetsAt`、`status`を観測した。パーサは各値を任意項目として扱い、未知のfield/windowを無視する。実値はログ・Issue/PRへ転載しない。
 - Claude Code 2.1.330の`--help`で`--permission-prompts`、`--input-format stream-json`、`--strict-mcp-config`、`--restricted`、`--safe-mode`を確認した。公式仕様上`--safe-mode`はMCPを読み込まない。PermissionRequest検証では`--restricted`でユーザー/プロジェクト/ローカル設定を避け、一時`--settings`だけを指定し、`--strict-mcp-config`でMCPを無効にする。管理ポリシーは適用される。
-- PR #15のSocket置換前の実地確認では、PermissionRequest Hook呼び出し後にHookが`/dev/tty`を開けずdenyし、`permission_denied`、`denials=1`、`target_state=absent`を確認した。現在のSocket経路はこのPRでは実API試行しておらず、上記の人間向け手順でallow/deny/timeoutを確認する。CLI stream-json入力形式は上記のとおり2.1.330実機で受理を確認した。
+- PR #15（Socket置換前）ではHookが`/dev/tty`を開けずdenyした。Socket置換後のhead `d1657d4f09eacb02e9abc197ff75ed8db48ea697`では、上記の許可・拒否・無応答の3ケースを人間が実地確認し、承認前はすべて対象不在、すべて正常終了した。CLI stream-json入力形式は上記のとおり2.1.330実機で受理を確認した。
 - 利用枠イベントは人間による実地観測済み。`claude auth status`だけでは残り利用枠は得られず、本文の値はアカウント状態に依存する。
 - 以前のAPI retryで観測したエラー原因は特定できていない。retryカテゴリとHTTP statusはイベントに含まれる場合だけ安全な固定分類で記録し、元のAPI要求や認証情報から原因を推測しない。
-- 偽CLI/認証不要テストで正常/失敗result、停止要求後の失敗、exit 130単体、直接SIGINT、SIGTERM、中断result、複数resultのsuccess/failure競合、rate limit情報の欠損/未知形式/不正な型、PermissionRequestの対象要求一致・不一致、完全回答と不完全回答の判断、Hook出力JSON、一時設定生成、空白を保つdelta出力を確認した。Claude Code本体ではHook呼び出しとfail-closed denyを人間が実地確認したが、動的承認は未確認。
+- 偽CLI/認証不要テストで正常/失敗result、停止要求後の失敗、exit 130単体、直接SIGINT、SIGTERM、中断result、複数resultのsuccess/failure競合、rate limit情報の欠損/未知形式/不正な型、PermissionRequestのフレーム検証・相関・判断・後片付け、一時設定生成、空白を保つdelta出力を確認した。Claude Code本体でのSocket経由allow/deny/timeoutの実地結果は上記表に記載した。Hook自体の全失敗経路は未確認。
 - Linux amd64上でテスト・vetを実行し、Linux amd64/arm64向けにGoバイナリをクロスビルドした。ARM64実機・Claude Code CLIのARM64実行は未確認。
 
 ## 検証コードの契約
@@ -102,7 +120,7 @@ GO111MODULE=off go run . -resume SESSION_ID -prompt 'Reply with exactly: resumed
 - `-resume` はCLIの `--resume SESSION_ID` に対応する。`-interrupt-after` はSIGINT、`-kill-after` は強制終了を送り、後者は意図的に非ゼロ終了する。
 - `dontAsk` は確認が必要な要求を拒否する。設定ルールや読み取り専用操作は許可される場合があり、OS隔離の代替にはならない。
 - `-stream-input` はstdinをCLIへ転送し、`--input-format stream-json` を指定する。
-- `-permission-hook-test`は短命の一時設定にcommand型`PreToolUse` / `PermissionRequest` Hookを登録する。PreToolUseは固定コマンド以外をdenyし、PermissionRequestは要求ID付きUnix Socketで親から一回のy/n回答を受ける。未応答・不一致・切断・不正要求はdenyし、Hook failureはblockする。許可ルールは保存しない。
+- `-permission-hook-test`は短命の一時設定にcommand型`PreToolUse` / `PermissionRequest` Hookを登録する。PreToolUseは固定コマンド以外をdenyし、PermissionRequestは要求ID付きUnix Socketで親から一回のy/n回答を受ける。未応答・不一致・切断・不正要求はdenyする。Hook設定には`onFailure: block`を指定するが、Hook自体の全失敗時に拒否されるかは未確認。許可ルールは保存しない。
 
 Codex App Server検証と共通なのはGoから公式CLIを起動すること、stdout/stderrの分離、セッション識別子と終了状態の観測、タイムアウトとプロセス停止の扱い。Claude Code固有なのは `-p` / stream-jsonイベント形式、`--resume`、権限モード・許可ツール指定、認証/サブスクリプションのCLI状態である。共通アダプター、永続化、承認UIは含めない。
 
@@ -117,4 +135,4 @@ Codex App Server検証と共通なのはGoから公式CLIを起動すること�
 - [Agent SDK approvals and user input](https://code.claude.com/docs/en/agent-sdk/user-input)
 - [Agent SDK TypeScript reference: SDKUserMessage](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage)
 
-この後続PRはREADMEの実地結果、GoのHook・観測/判定コード、回帰テストの順に読む。本PRはCLI実行・Hook呼び出し・fail-closed拒否までの部分成果とし、Issue #5は動的承認の残存検証を別PRで終えるまで未完了とする。
+このspikeはGoから公式CLIを起動するMVP方針と、Socket経由の限定的な操作承認を検証する。上記の未確認事項は製品で利用可能と判断する前に別途検証する。
