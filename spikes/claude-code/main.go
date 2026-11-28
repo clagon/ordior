@@ -28,6 +28,7 @@ type streamMessage struct {
 	Error             string            `json:"error"`
 	ErrorStatus       json.RawMessage   `json:"error_status"`
 	PermissionDenials []json.RawMessage `json:"permission_denials"`
+	RateLimitInfo     json.RawMessage   `json:"rate_limit_info"`
 	Event             struct {
 		Delta struct {
 			Type string `json:"type"`
@@ -60,10 +61,17 @@ func run() error {
 	prompt := flag.String("prompt", "Reply with exactly: claude-code-ok", "single-turn prompt")
 	resumeID := flag.String("resume", "", "resume an existing session ID")
 	allowedTools := flag.String("allowed-tools", "", "tools to allow without prompting")
+	permissionMCPConfig := flag.String("permission-mcp-config", "", "explicit MCP config for opt-in permission prompt verification")
+	permissionPromptTool := flag.String("permission-prompt-tool", "", "full MCP tool name for opt-in permission prompt verification")
+	streamInput := flag.Bool("stream-input", false, "read user messages from stdin as stream-json")
 	timeout := flag.Duration("timeout", 3*time.Minute, "overall operation timeout")
 	interruptAfter := flag.Duration("interrupt-after", 0, "send SIGINT after this delay")
 	killAfter := flag.Duration("kill-after", 0, "kill the CLI after this delay (abnormal-exit verification)")
 	flag.Parse()
+	args, err := commandArgs(*prompt, *resumeID, *allowedTools, *permissionMCPConfig, *permissionPromptTool, *streamInput)
+	if err != nil {
+		return err
+	}
 	if *interruptAfter > 0 && *killAfter > 0 {
 		return errors.New("-interrupt-after and -kill-after cannot be combined")
 	}
@@ -73,15 +81,8 @@ func run() error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	args := []string{"--safe-mode", "--print", *prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk", "--permission-prompts", "none"}
-	if *allowedTools != "" {
-		args = append(args, "--allowedTools", *allowedTools)
-	}
-	if *resumeID != "" {
-		args = append(args, "--resume", *resumeID)
-	}
 	cmd := exec.CommandContext(ctx, *cli, args...)
-	cmd.Stdin = strings.NewReader("")
+	configureStdin(cmd, *streamInput, os.Stdin)
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -104,6 +105,7 @@ func run() error {
 	sessionID := ""
 	resultSeen := false
 	var result streamMessage
+	resultCount := 0
 	interrupted := false
 	killed := false
 	for {
@@ -171,6 +173,9 @@ func run() error {
 			if line.message.Subtype == "api_retry" {
 				fmt.Fprintf(os.Stderr, "api_retry: category=%s status=%s\n", retryCategory(line.message.Error), retryStatus(line.message.ErrorStatus))
 			}
+			if line.message.Type == "rate_limit_event" {
+				fmt.Fprintf(os.Stderr, "rate_limit: %s\n", summarizeRateLimit(line.message.RateLimitInfo))
+			}
 			if line.message.Type == "stream_event" && line.message.Event.Delta.Type == "text_delta" {
 				if err := writeTextDelta(os.Stdout, line.message.Event.Delta.Text); err != nil {
 					_ = cmd.Process.Kill()
@@ -180,21 +185,68 @@ func run() error {
 			}
 			if line.message.Type == "result" {
 				resultSeen = true
+				resultCount++
 				result = line.message
-				fmt.Fprintf(os.Stderr, "result: subtype=%s error=%t denials=%d\n", result.Subtype, result.IsError, len(result.PermissionDenials))
+				fmt.Fprintf(os.Stderr, "result: count=%d subtype=%s error=%t denials=%d\n", resultCount, result.Subtype, result.IsError, len(result.PermissionDenials))
 			}
 		}
 	}
+}
+
+func configureStdin(cmd *exec.Cmd, streamInput bool, stdin io.Reader) {
+	if streamInput {
+		cmd.Stdin = stdin
+		return
+	}
+	cmd.Stdin = strings.NewReader("")
+}
+
+func commandArgs(prompt, resumeID, allowedTools, permissionMCPConfig, permissionPromptTool string, streamInput bool) ([]string, error) {
+	args := []string{"--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "dontAsk", "--permission-prompts", "none"}
+	if !streamInput {
+		args = append(args, prompt)
+	}
+	if (permissionMCPConfig == "") != (permissionPromptTool == "") {
+		return nil, errors.New("-permission-mcp-config and -permission-prompt-tool must be used together")
+	}
+	if permissionMCPConfig != "" && allowedTools != "" {
+		return nil, errors.New("-allowed-tools cannot be combined with permission prompt verification")
+	}
+	if permissionMCPConfig == "" {
+		args = append([]string{"--safe-mode"}, args...)
+	} else {
+		// Restricted mode skips user/project/local settings; strict MCP mode loads only this explicit host.
+		args = []string{"--restricted", "--strict-mcp-config", "--mcp-config", permissionMCPConfig, "--tools", "Bash,Read", "--permission-mode", "default", "--permission-prompt-tool", permissionPromptTool, "--permission-prompts", "host", "--print", "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
+		if !streamInput {
+			args = append(args, prompt)
+		}
+	}
+	if streamInput {
+		args = append(args, "--input-format", "stream-json")
+	}
+	if allowedTools != "" {
+		args = append(args, "--allowedTools", allowedTools)
+	}
+	if resumeID != "" {
+		args = append(args, "--resume", resumeID)
+	}
+	return args, nil
 }
 
 func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {
 	if killed {
 		return "failed", errors.New("Claude Code was killed before completion")
 	}
+	if interrupted && (isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT)) {
+		return "interrupted", errInterrupted
+	}
 	if interrupted {
 		if resultSeen {
 			if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT)) {
 				return "interrupted", errInterrupted
+			}
+			if result.Subtype == "error_during_execution" && result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode) || isExitCode(waitErr, 1)) && !isSignal(waitErr, syscall.SIGTERM) {
+				return "interrupted", fmt.Errorf("%w (result=%s, is_error=true)", errInterrupted, result.Subtype)
 			}
 			if result.Subtype != "success" || result.IsError {
 				return "failed", fmt.Errorf("Claude Code returned a non-success result after SIGINT (subtype=%s)", result.Subtype)
@@ -204,8 +256,8 @@ func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitE
 			}
 			return "completed", nil
 		}
-		if waitErr == nil || isExitCode(waitErr, sigintExitCode) || isSignal(waitErr, syscall.SIGINT) {
-			return "interrupted", errInterrupted
+		if waitErr == nil {
+			return "failed", errors.New("Claude Code exited without a result after SIGINT")
 		}
 		return "failed", fmt.Errorf("Claude Code failed after SIGINT: %w", waitErr)
 	}
@@ -219,6 +271,67 @@ func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitE
 		return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
 	}
 	return "completed", nil
+}
+
+func summarizeRateLimit(raw json.RawMessage) string {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "info=missing"
+	}
+	var info map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &info); err != nil || info == nil {
+		return "info=invalid"
+	}
+	parts := []string{
+		"status=" + safeJSONField(info, "status"),
+		"resets_at=" + safeJSONField(info, "resetsAt"),
+		"type=" + safeJSONField(info, "rateLimitType"),
+		"overage=" + safeJSONField(info, "overageStatus"),
+		"overage_disabled_reason=" + safeJSONField(info, "overageDisabledReason"),
+		"using_overage=" + safeJSONField(info, "isUsingOverage"),
+	}
+	var windows map[string]json.RawMessage
+	if value := info["unifiedWindows"]; len(value) > 0 {
+		if err := json.Unmarshal(value, &windows); err != nil {
+			parts = append(parts, "windows=invalid")
+		} else {
+			for _, name := range []string{"five_hour", "seven_day"} {
+				var window map[string]json.RawMessage
+				if err := json.Unmarshal(windows[name], &window); err != nil || window == nil {
+					continue
+				}
+				parts = append(parts, name+"_utilization="+safeJSONField(window, "utilization"), name+"_resets_at="+safeJSONField(window, "resetsAt"), name+"_status="+safeJSONField(window, "status"))
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func safeJSONField(fields map[string]json.RawMessage, name string) string {
+	raw, ok := fields[name]
+	if !ok {
+		return "missing"
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "null"
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err == nil {
+		return strings.Map(func(char rune) rune {
+			if char < 0x20 || char == 0x7f {
+				return '_'
+			}
+			return char
+		}, value)
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err == nil {
+		return number.String()
+	}
+	var boolean bool
+	if err := json.Unmarshal(raw, &boolean); err == nil {
+		return strconv.FormatBool(boolean)
+	}
+	return "invalid"
 }
 
 func isExitCode(err error, code int) bool {
