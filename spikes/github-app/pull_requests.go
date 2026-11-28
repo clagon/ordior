@@ -43,7 +43,8 @@ type pullRequestReviewResult struct {
 }
 
 type pullRequestMerge struct {
-	SHA string `json:"sha"`
+	SHA         string `json:"sha"`
+	MergeMethod string `json:"merge_method"`
 }
 
 type pullRequestMergeResult struct {
@@ -108,8 +109,8 @@ func verifyPullRequestReviewWithClient(repo string, number int64, event, expecte
 	return result, nil
 }
 
-func verifyPullRequestMerge(repo string, number int64, expectedHead string, confirmMerge, confirmRules bool, token string, timeout time.Duration) error {
-	result, err := verifyPullRequestMergeWithClient(repo, number, expectedHead, confirmMerge, confirmRules, token, githubClient(timeout))
+func verifyPullRequestMerge(repo string, number int64, expectedHead, mergeMethod string, confirmMerge, confirmRules bool, token string, timeout time.Duration) error {
+	result, err := verifyPullRequestMergeWithClient(repo, number, expectedHead, mergeMethod, confirmMerge, confirmRules, token, githubClient(timeout))
 	if err != nil {
 		return err
 	}
@@ -117,10 +118,10 @@ func verifyPullRequestMerge(repo string, number int64, expectedHead string, conf
 	return nil
 }
 
-func verifyPullRequestMergeWithClient(repo string, number int64, expectedHead string, confirmMerge, confirmRules bool, token string, client httpDoer) (pullRequestMergeResult, error) {
+func verifyPullRequestMergeWithClient(repo string, number int64, expectedHead, mergeMethod string, confirmMerge, confirmRules bool, token string, client httpDoer) (pullRequestMergeResult, error) {
 	var result pullRequestMergeResult
-	if !confirmMerge || !confirmRules || number <= 0 || !validHeadSHA(expectedHead) {
-		return result, errors.New("merge probe requires a disposable pull request, confirmation that all rules are satisfied, and a full expected head SHA")
+	if !confirmMerge || !confirmRules || number <= 0 || !validHeadSHA(expectedHead) || !validMergeMethod(mergeMethod) {
+		return result, errors.New("merge probe requires a disposable pull request, an explicit merge method, confirmation that all rules are satisfied, and a full expected head SHA")
 	}
 	pr, err := getPullRequest(client, token, repo, number)
 	if err != nil {
@@ -130,7 +131,7 @@ func verifyPullRequestMergeWithClient(repo string, number int64, expectedHead st
 		return result, err
 	}
 
-	payload, err := json.Marshal(pullRequestMerge{SHA: pr.Head.SHA})
+	payload, err := json.Marshal(pullRequestMerge{SHA: pr.Head.SHA, MergeMethod: mergeMethod})
 	if err != nil {
 		return result, errors.New("could not encode pull request merge request")
 	}
@@ -207,11 +208,11 @@ func githubAPIStatusError(operation string, status int, body []byte) error {
 	case http.StatusUnauthorized:
 		category = "authentication_denied"
 	case http.StatusForbidden:
-		category = "authorization_denied_or_abuse_protection"
+		category = "forbidden_or_policy_denied"
 	case http.StatusNotFound:
 		category = "not_found_or_hidden"
 	case http.StatusMethodNotAllowed:
-		category = "merge_not_allowed_or_rules_blocked"
+		category = "method_not_allowed_or_merge_unavailable"
 	case http.StatusConflict:
 		category = "head_conflict"
 	case http.StatusUnprocessableEntity:

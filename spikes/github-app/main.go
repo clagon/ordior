@@ -31,6 +31,7 @@ type options struct {
 	privateKeyPath  string
 	mode            string
 	reviewEvent     string
+	mergeMethod     string
 	expectedHead    string
 	confirmReview   bool
 	confirmMerge    bool
@@ -74,6 +75,7 @@ func run() (runErr error) {
 	flag.BoolVar(&opts.confirmPush, "confirm-protected-push", false, "confirm that direct push targets only an ordior-guard-* test branch")
 	flag.Int64Var(&opts.pullRequest, "pull-request", 0, "pull request number (review or merge mode)")
 	flag.StringVar(&opts.reviewEvent, "review-event", "APPROVE", "review event: APPROVE, COMMENT, or REQUEST_CHANGES")
+	flag.StringVar(&opts.mergeMethod, "merge-method", "", "merge method for merge mode: merge, squash, or rebase")
 	flag.StringVar(&opts.expectedHead, "expected-head-sha", "", "expected pull request head SHA (review or merge mode)")
 	flag.BoolVar(&opts.confirmReview, "confirm-review", false, "confirm that review mode targets a disposable verification pull request")
 	flag.BoolVar(&opts.confirmMerge, "confirm-merge", false, "confirm that merge mode may merge a disposable verification pull request")
@@ -136,7 +138,7 @@ func run() (runErr error) {
 	case "review":
 		return verifyPullRequestReview(opts.repository, opts.pullRequest, opts.reviewEvent, opts.expectedHead, opts.confirmReview, token.Token, opts.requestTimeout)
 	case "merge":
-		return verifyPullRequestMerge(opts.repository, opts.pullRequest, opts.expectedHead, opts.confirmMerge, opts.confirmRules, token.Token, opts.requestTimeout)
+		return verifyPullRequestMerge(opts.repository, opts.pullRequest, opts.expectedHead, opts.mergeMethod, opts.confirmMerge, opts.confirmRules, token.Token, opts.requestTimeout)
 	case "protected-push":
 		return verifyProtectedBranchPush(opts.repository, opts.protectedBranch, token.Token)
 	default:
@@ -159,26 +161,26 @@ func validateOptions(opts options) error {
 	}
 	switch opts.mode {
 	case "write", "readonly":
-		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush {
+		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.mergeMethod != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush {
 			return errors.New("scope and pull request options cannot be used with this mode")
 		}
 	case "scope":
-		if opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush || !validRepository(opts.outsideRepo) || strings.EqualFold(opts.repository, opts.outsideRepo) {
+		if opts.pullRequest != 0 || opts.expectedHead != "" || opts.mergeMethod != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush || !validRepository(opts.outsideRepo) || strings.EqualFold(opts.repository, opts.outsideRepo) {
 			return errors.New("scope mode requires a different -outside-repository in owner/name form")
 		}
 	case "review":
-		if opts.outsideRepo != "" || !validHeadSHA(opts.expectedHead) || !opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush || opts.pullRequest <= 0 {
+		if opts.outsideRepo != "" || !validHeadSHA(opts.expectedHead) || opts.mergeMethod != "" || !opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush || opts.pullRequest <= 0 {
 			return errors.New("review mode requires -pull-request, -expected-head-sha, and -confirm-review")
 		}
 		if opts.reviewEvent != "APPROVE" && opts.reviewEvent != "COMMENT" && opts.reviewEvent != "REQUEST_CHANGES" {
 			return errors.New("-review-event must be APPROVE, COMMENT, or REQUEST_CHANGES")
 		}
 	case "merge":
-		if opts.outsideRepo != "" || opts.pullRequest <= 0 || !validHeadSHA(opts.expectedHead) || !opts.confirmMerge || !opts.confirmRules || opts.confirmReview || opts.protectedBranch != "" || opts.confirmPush {
-			return errors.New("merge mode requires -pull-request, -expected-head-sha, -confirm-rules-satisfied, and -confirm-merge")
+		if opts.outsideRepo != "" || opts.pullRequest <= 0 || !validHeadSHA(opts.expectedHead) || !validMergeMethod(opts.mergeMethod) || !opts.confirmMerge || !opts.confirmRules || opts.confirmReview || opts.protectedBranch != "" || opts.confirmPush {
+			return errors.New("merge mode requires -pull-request, -expected-head-sha, -merge-method, -confirm-rules-satisfied, and -confirm-merge")
 		}
 	case "protected-push":
-		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || !opts.confirmPush || !validProtectedBranch(opts.protectedBranch) {
+		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.mergeMethod != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || !opts.confirmPush || !validProtectedBranch(opts.protectedBranch) {
 			return errors.New("protected-push mode requires -protected-branch matching ordior-guard-* and -confirm-protected-push")
 		}
 	default:
@@ -222,4 +224,8 @@ func validProtectedBranch(branch string) bool {
 
 func validHeadSHA(sha string) bool {
 	return regexp.MustCompile(`^[A-Fa-f0-9]{40}$`).MatchString(sha)
+}
+
+func validMergeMethod(method string) bool {
+	return method == "merge" || method == "squash" || method == "rebase"
 }

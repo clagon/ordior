@@ -186,7 +186,7 @@ func TestPullRequestPreflightRejectsDraftClosedMergedAndChangedHead(t *testing.T
 				calls++
 				return jsonResponse(r, http.StatusOK, test.edit(testPullRequestJSON(wantHead))), nil
 			})}
-			_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, true, true, "dummy-token", client)
+			_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, "merge", true, true, "dummy-token", client)
 			if err == nil || calls != 1 {
 				t.Fatalf("preflight error = %v, API calls = %d", err, calls)
 			}
@@ -198,7 +198,7 @@ func TestPullRequestTransportFailureIsNotAuthorizationDenial(t *testing.T) {
 	client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("connection refused with secret")
 	})}
-	_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, strings.Repeat("a", 40), true, true, "dummy-token", client)
+	_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, strings.Repeat("a", 40), "merge", true, true, "dummy-token", client)
 	if err == nil || !strings.Contains(err.Error(), "network_error") || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("transport error = %v", err)
 	}
@@ -233,11 +233,11 @@ func TestPullRequestMergeChecksTargetAndConfirmsMergedResponse(t *testing.T) {
 			return nil, errors.New("unexpected request")
 		}
 	})}
-	result, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, true, true, "dummy-token", client)
+	result, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, "squash", true, true, "dummy-token", client)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotMerge.SHA != wantHead || !result.Merged || result.SHA != wantMergeSHA || calls != 2 {
+	if gotMerge.SHA != wantHead || gotMerge.MergeMethod != "squash" || !result.Merged || result.SHA != wantMergeSHA || calls != 2 {
 		t.Fatalf("merge request/result = %#v / %#v, API calls = %d", gotMerge, result, calls)
 	}
 }
@@ -250,8 +250,8 @@ func TestPullRequestMergeReportsRuleRejectionAndUnconfirmedSuccess(t *testing.T)
 		body   string
 		want   string
 	}{
-		{name: "rule blocked", status: http.StatusMethodNotAllowed, body: `{"message":"Protected branch update failed"}`, want: "merge_not_allowed_or_rules_blocked"},
-		{name: "permission denied", status: http.StatusForbidden, body: `{"message":"Resource not accessible by integration"}`, want: "authorization_denied_or_abuse_protection"},
+		{name: "method not allowed", status: http.StatusMethodNotAllowed, body: `{"message":"Protected branch update failed"}`, want: "method_not_allowed_or_merge_unavailable"},
+		{name: "forbidden", status: http.StatusForbidden, body: `{"message":"Resource not accessible by integration"}`, want: "forbidden_or_policy_denied"},
 		{name: "head conflict", status: http.StatusConflict, body: `{"message":"Head SHA does not match"}`, want: "head_conflict"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -263,7 +263,7 @@ func TestPullRequestMergeReportsRuleRejectionAndUnconfirmedSuccess(t *testing.T)
 				}
 				return jsonResponse(r, test.status, test.body), nil
 			})}
-			_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, true, true, "dummy-token", client)
+			_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, "merge", true, true, "dummy-token", client)
 			if err == nil || !strings.Contains(err.Error(), test.want) || calls != 2 {
 				t.Fatalf("merge error = %v, API calls = %d, want %q", err, calls, test.want)
 			}
@@ -276,7 +276,7 @@ func TestPullRequestMergeReportsRuleRejectionAndUnconfirmedSuccess(t *testing.T)
 		}
 		return jsonResponse(r, http.StatusOK, `{"merged":false,"message":"merge was not completed"}`), nil
 	})}
-	_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, true, true, "dummy-token", client)
+	_, err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, "merge", true, true, "dummy-token", client)
 	if err == nil || !strings.Contains(err.Error(), "merged=true") {
 		t.Fatalf("unconfirmed merge response = %v", err)
 	}
@@ -609,6 +609,7 @@ func TestValidateOptionsRequiresGuardedProbeTargets(t *testing.T) {
 		t.Fatalf("valid review options: %v", err)
 	}
 	valid.mode = "merge"
+	valid.mergeMethod = "squash"
 	valid.confirmMerge = true
 	valid.confirmRules = true
 	valid.confirmReview = false
@@ -625,6 +626,11 @@ func TestValidateOptionsRequiresGuardedProbeTargets(t *testing.T) {
 		t.Fatal("accepted merge mode without rules-satisfied confirmation")
 	}
 	valid.confirmRules = true
+	valid.mergeMethod = "unsupported"
+	if err := validateOptions(valid); err == nil {
+		t.Fatal("accepted an unsupported merge method")
+	}
+	valid.mergeMethod = "squash"
 	valid.expectedHead = "not-a-full-sha"
 	if err := validateOptions(valid); err == nil {
 		t.Fatal("accepted merge mode without a full head SHA")
