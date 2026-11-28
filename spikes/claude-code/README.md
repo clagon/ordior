@@ -56,7 +56,7 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 - `PermissionRequest` HookはClaude Codeが権限判断を必要とした要求でのみ呼ばれる。Hookが要求を完全一致で確認し、対象ファイルがまだ存在しないことを確認してから人間へ尋ねる。
 - Hookは要求JSONをstdinから読み、応答は`hookSpecificOutput.hookEventName=PermissionRequest`と`decision.behavior=allow|deny`でstdoutへ返す。`updatedPermissions`は返さないため許可ルールは保存しない。
 - 人間への質問はHookプロセスが`/dev/tty`を直接開いて表示する。Claude CLIのstdinはJSON入力に使われるため、Hook応答は人間のTTY入力だけから受け付ける。
-- `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`に加え、両Hookの`onFailure: block`でprompt fallbackとHook起動失敗時の実行を防ぐ。Claudeの作業ディレクトリはHookとテスト対象だけを置く専用一時領域で、プロンプトも固定の一回の操作に限定する。管理ポリシーはCLI側で維持される。
+- `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`に加え、両Hookの`onFailure: block`でprompt fallbackとHook起動失敗時の実行を防ぐ。Claudeの作業ディレクトリは一時設定とテスト対象だけを置く専用一時領域で、プロンプトも固定の一回の操作に限定する。管理ポリシーはCLI側で維持される。
 - Hook timeoutは公式契約どおり秒単位で設定する。Hook実行は15秒、TTYの人間応答待ちは10秒であり、異なるタイマーとしている。
 - これはCLI Hookによる検証であり、OSレベルの隔離ではない。専用ディレクトリとHookは意図しない要求を抑止・検出するためのものとして扱い、承認質問なしに対象が作成された場合は管理ポリシー等による可能性を記録して検証を無効とする。
 
