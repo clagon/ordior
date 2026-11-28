@@ -38,6 +38,10 @@ Both runs used Linux x86_64 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL
 
 ## Conditions for a fuller verification
 
+The candidate composition, preparation gates, and human-run procedure are in
+[COMPOSITION.md](COMPOSITION.md). No host setup or authentication change is
+performed by this probe.
+
 - **File and build tools:** keep the project/worktree and HOME as separate writable mounts; expose only required executable/runtime directories read-only. Give Go build caches a separate writable directory. Avoid the complete host HOME and parent directories containing other projects. Repeat the fake-secret and outside-write controls, including a symlink inside `/work` that points toward an unmounted fixture.
 - **Git/gh and official harnesses:** the isolated local Git test proves only basic local Git. Test `gh --version` and `codex`/`claude --version` with an isolated HOME and no credentials. Then, only after human approval, test authorized login/token handoff and a limited GitHub App token in a dedicated environment. Do not mount the real authentication HOME or backend private keys. Network access must be narrowly mediated for DNS, authentication, tool updates, and GitHub while rejecting private/LAN/Tailscale destinations; a network namespace that drops all packets does not meet that requirement.
 - **Process collection:** confirm the transient-service control can stop the worker, child, and grandchild after normal exit, SIGTERM, SIGKILL, and leader failure. Include a descendant that attempts to move cgroups. Do not use broad `pkill` or PID scans as a cleanup mechanism.
