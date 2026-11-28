@@ -60,7 +60,7 @@ func TestCallTimesOutWithoutResponse(t *testing.T) {
 func TestCallAnswersApprovalRequestWithSameID(t *testing.T) {
 	c, peer := testClient()
 	defer peer.Close()
-	c.decision = "accept"
+	c.decision = "decline"
 	result := make(chan error, 1)
 	go func() {
 		_, err := c.call(context.Background(), "turn/start", map[string]any{})
@@ -70,7 +70,7 @@ func TestCallAnswersApprovalRequestWithSameID(t *testing.T) {
 	c.messages <- incoming{message: message{
 		"id":     "approval-7",
 		"method": "item/commandExecution/requestApproval",
-		"params": map[string]any{"command": "touch /tmp/spike-marker"},
+		"params": map[string]any{"command": "pwd", "cwd": "/workspace", "itemId": "item-3"},
 	}}
 	var approval message
 	if err := json.NewDecoder(bufio.NewReader(peer)).Decode(&approval); err != nil {
@@ -80,12 +80,28 @@ func TestCallAnswersApprovalRequestWithSameID(t *testing.T) {
 		t.Fatalf("approval response ID = %v, want approval-7", approval["id"])
 	}
 	decision := nestedString(approval, "result", "decision")
-	if decision != "accept" {
-		t.Fatalf("approval decision = %q, want accept", decision)
+	if decision != "decline" {
+		t.Fatalf("approval decision = %q, want decline", decision)
 	}
 	c.messages <- incoming{message: message{"id": request["id"], "result": map[string]any{}}}
 	if err := <-result; err != nil {
 		t.Fatalf("call returned error: %v", err)
+	}
+}
+
+func TestApprovalRequestWithoutReviewDetailsIsDeclined(t *testing.T) {
+	c := &client{decision: "ask"}
+	decision, err := c.approvalDecision("item/commandExecution/requestApproval", 1, map[string]any{"cwd": "/workspace"})
+	if err != nil || decision != "decline" {
+		t.Fatalf("approvalDecision() = %q, %v; want decline, nil", decision, err)
+	}
+}
+
+func TestUnknownApprovalRequestIsRejected(t *testing.T) {
+	c := &client{}
+	err := c.answerServerRequest(message{"id": 1, "method": "item/permissions/requestApproval", "params": map[string]any{}})
+	if err == nil {
+		t.Fatal("answerServerRequest() accepted an unknown permission request")
 	}
 }
 

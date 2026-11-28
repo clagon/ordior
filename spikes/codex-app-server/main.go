@@ -44,12 +44,12 @@ func main() {
 func run() error {
 	prompt := flag.String("prompt", "Reply with exactly: app-server-ok", "single-turn prompt")
 	resumeID := flag.String("resume", "", "resume an existing thread ID")
-	approval := flag.String("approval", "decline", "approval decision: accept, decline, cancel, or ask interactively")
+	approval := flag.String("approval", "decline", "approval handling: decline, cancel, or ask interactively")
 	interruptAfter := flag.Duration("interrupt-after", 0, "request turn/interrupt after this delay")
 	killAfter := flag.Duration("kill-server-after", 0, "kill the app-server after this delay (abnormal-exit verification)")
 	timeout := flag.Duration("timeout", 3*time.Minute, "overall operation timeout")
 	flag.Parse()
-	if *approval != "accept" && *approval != "decline" && *approval != "cancel" && *approval != "ask" {
+	if *approval != "decline" && *approval != "cancel" && *approval != "ask" {
 		return fmt.Errorf("invalid -approval %q", *approval)
 	}
 
@@ -297,7 +297,8 @@ func (c *client) answerServerRequest(m message) error {
 	if method != "item/commandExecution/requestApproval" && method != "execCommandApproval" {
 		return fmt.Errorf("unsupported app-server request %q (id=%v)", method, id)
 	}
-	decision, err := c.approvalDecision(method, id)
+	params, _ := m["params"].(map[string]any)
+	decision, err := c.approvalDecision(method, id, params)
 	if err != nil {
 		return err
 	}
@@ -306,9 +307,9 @@ func (c *client) answerServerRequest(m message) error {
 	case "item/commandExecution/requestApproval":
 		result = map[string]any{"decision": decision}
 	case "execCommandApproval":
-		legacyDecision := "denied"
-		if decision == "accept" {
-			legacyDecision = "approved"
+		legacyDecision := map[string]string{"accept": "approved", "decline": "denied", "cancel": "abort"}[decision]
+		if legacyDecision == "" {
+			return fmt.Errorf("unsupported legacy approval decision %q", decision)
 		}
 		result = map[string]any{"decision": legacyDecision}
 	default:
@@ -318,11 +319,19 @@ func (c *client) answerServerRequest(m message) error {
 	return c.write(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-func (c *client) approvalDecision(method string, id any) (string, error) {
+func (c *client) approvalDecision(method string, id any, params map[string]any) (string, error) {
+	if !hasApprovalDetails(method, params) {
+		fmt.Fprintf(os.Stderr, "Declining approval request %v: command, working directory, or item ID is missing\n", id)
+		return "decline", nil
+	}
 	if c.decision != "ask" {
 		return c.decision, nil
 	}
-	fmt.Fprintf(os.Stderr, "Approval required (%s, request %v). Enter accept, decline, or cancel: ", method, id)
+	request, err := json.MarshalIndent(params, "", "  ")
+	if err != nil {
+		return "decline", nil
+	}
+	fmt.Fprintf(os.Stderr, "Approval required (%s, request %v). Review the full request before deciding:\n%s\nEnter accept, decline, or cancel: ", method, id, request)
 	answer := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
@@ -352,6 +361,26 @@ func (c *client) write(m any) error {
 		return fmt.Errorf("write app-server request: %w", err)
 	}
 	return nil
+}
+
+func hasApprovalDetails(method string, params map[string]any) bool {
+	if params == nil || nestedString(params, "cwd") == "" {
+		return false
+	}
+	switch method {
+	case "item/commandExecution/requestApproval":
+		return nestedString(params, "itemId") != "" && nestedString(params, "command") != ""
+	case "execCommandApproval":
+		command, ok := params["command"].([]any)
+		if !ok || len(command) == 0 {
+			return false
+		}
+		_, hasCallID := params["callId"].(string)
+		_, hasConversationID := params["conversationId"].(string)
+		return hasCallID && hasConversationID
+	default:
+		return false
+	}
 }
 
 func nestedMap(m map[string]any, keys ...string) map[string]any {

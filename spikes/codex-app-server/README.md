@@ -20,13 +20,13 @@ GO111MODULE=off go run . -resume THREAD_ID -prompt 'Reply with exactly: resumed-
 割り込みと実行中のプロセス終了は、それぞれ次のオプションで再現する。どちらも長いモデル作業の完了を待たずに状態を確認する目的で、無害な `sleep` を使う。
 
 ```sh
-GO111MODULE=off go run . -approval accept -interrupt-after 8s -prompt 'Use the shell to run `sleep 45`, then reply exactly: slept.'
-GO111MODULE=off go run . -kill-server-after 8s -prompt 'Use the shell to run `sleep 45`, then reply exactly: slept.'
+GO111MODULE=off go run . -approval ask -interrupt-after 8s -prompt 'Use the shell to run `sleep 45`, then reply exactly: slept.'
+GO111MODULE=off go run . -approval ask -kill-server-after 8s -prompt 'Use the shell to run `sleep 45`, then reply exactly: slept.'
 ```
 
 `-kill-server-after` は異常終了を検証するため意図的に非ゼロ終了する。表示されたthread IDを `-resume` に渡し、新しいプロセスで再開できるかを確認する。
 
-コマンド承認は `approvalPolicy=untrusted` と read-only sandbox を使い、読み取りだけの `pwd` で再現する。`-approval ask` はserver requestを受けた時点で標準入力を待ち、`accept` / `decline` / `cancel` を入力する。自動試験には `-approval accept` / `-approval decline` を使う。
+コマンド承認は `approvalPolicy=untrusted` と read-only sandbox を使い、読み取りだけの `pwd` で再現する。承認の自動accept機能はない。`-approval ask` は要求内容全体を表示して標準入力を待つため、command・cwd・reasonなどを確認してから `accept` / `decline` / `cancel` を入力する。表示に必要なcommand・cwd・item IDが欠けた要求は自動拒否し、未対応の要求methodはエラー終了する。非対話での既定値は `-approval decline`。
 
 ```sh
 GO111MODULE=off go run . -approval ask -prompt 'Use the shell to run `pwd`, then reply exactly: approved.'
@@ -38,7 +38,7 @@ GO111MODULE=off go run . -approval ask -prompt 'Use the shell to run `pwd`, then
 - 通常ターンでは `item/agentMessage/delta`、`thread/tokenUsage/updated`、`account/rateLimits/updated`、`turn/completed` を受け、最終status `completed` を確認した。
 - `turn/interrupt` は要求応答後、対象turn IDについて `turn/completed.status=interrupted` を返した。
 - sleep実行中にapp-server子プロセスをkillすると、Go側は `signal: killed` を観測し、`turn/completed` が届かない異常終了として非ゼロ終了した。そのthread IDを使い別プロセスから再開し、新しいターンが完了した。中断された元のsleep処理が再開後に継続するかは確認していない。
-- `item/commandExecution/requestApproval` はJSON-RPC server requestとして到着し、request ID `0` を応答にそのまま使った。`decision=accept` では `pwd` が実行され、`decision=decline` では拒否エラーとturn完了を観測した。
+- `item/commandExecution/requestApproval` はJSON-RPC server requestとして到着し、request ID `0` を応答にそのまま使った。人が表示された要求を確認してacceptすると `pwd` が実行され、declineすると拒否エラーとturn完了を観測した。
 - CLIログイン済みの環境でターンが完了し、`account/rateLimits/updated` を観測した。資格情報の保存先・内部受け渡しや枠超過時の応答は未調査。意図的に利用枠を消費していない。
 - 試験環境はLinux x86_64のみ。ARM64は未確認。
 
