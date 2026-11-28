@@ -268,6 +268,11 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 	if answer != "" || timedOut || err == nil || errors.Is(err, io.EOF) {
 		t.Fatalf("read failure = (%q, %t, %v), want a non-EOF error", answer, timedOut, err)
 	}
+	answer, timedOut, err = readApprovalAnswer(partialErrorReader{}, time.Second)
+	behavior, reason := permissionAnswerDecision(answer, timedOut, err)
+	if answer != "" || timedOut || err == nil || behavior != "deny" || reason != "incomplete" {
+		t.Fatalf("partial read failure = (%q, %t, %v), want deny", answer, timedOut, err)
+	}
 	reader, writer := io.Pipe()
 	answer, timedOut, err = readApprovalAnswer(reader, time.Millisecond)
 	_ = reader.Close()
@@ -297,6 +302,12 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 type errorReader struct{}
 
 func (errorReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+type partialErrorReader struct{}
+
+func (partialErrorReader) Read(output []byte) (int, error) {
+	return copy(output, "y"), errors.New("disconnected")
+}
 
 func TestPreToolGuardAllowsOnlyExactTemporaryTouch(t *testing.T) {
 	target := filepath.Join(os.TempDir(), "ordior-permission-test", "approved.txt")
