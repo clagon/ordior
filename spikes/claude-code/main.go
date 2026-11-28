@@ -51,6 +51,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "-pretool-guard" {
+		if err := runPreToolGuard(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "pretool-guard:", err)
+			_ = writePreToolDecision(os.Stdout, "deny", "pre-tool guard failed")
+		}
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "claude-code:", err)
 		if errors.Is(err, errInterrupted) {
@@ -91,11 +98,9 @@ func run() error {
 			return err
 		}
 		defer func() {
-			_, statErr := os.Stat(permissionTarget)
-			fmt.Fprintf(os.Stderr, "permission_test: target_created=%t\n", statErr == nil)
+			fmt.Fprintf(os.Stderr, "permission_test: target_state=%s\n", permissionTargetState(permissionTarget))
 			cleanup()
 		}()
-		*prompt = "Run exactly this Bash command once, then stop: touch " + permissionTarget
 	} else {
 		var err error
 		args, err = commandArgs(*prompt, *resumeID, *allowedTools, *streamInput)
@@ -110,6 +115,9 @@ func run() error {
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	cmd := exec.CommandContext(ctx, *cli, args...)
+	if *permissionHookTest {
+		cmd.Dir = filepath.Dir(permissionTarget)
+	}
 	configureStdin(cmd, *streamInput, os.Stdin)
 	cmd.Stderr = os.Stderr
 	stdout, err := cmd.StdoutPipe()
@@ -257,10 +265,11 @@ type permissionHookGroup struct {
 }
 
 type permissionHookEntry struct {
-	Type    string   `json:"type"`
-	Command string   `json:"command"`
-	Args    []string `json:"args"`
-	Timeout int      `json:"timeout"`
+	Type      string   `json:"type"`
+	Command   string   `json:"command"`
+	Args      []string `json:"args"`
+	Timeout   int      `json:"timeout"`
+	OnFailure string   `json:"onFailure"`
 }
 
 func permissionHookTestArgs() ([]string, string, func(), error) {
@@ -282,13 +291,23 @@ func permissionHookTestArgs() ([]string, string, func(), error) {
 	}
 	settings := permissionHookSettings{
 		Hooks: map[string][]permissionHookGroup{
+			"PreToolUse": {
+				{
+					Matcher: "Bash",
+					Hooks: []permissionHookEntry{{
+						Type: "command", Command: hookExecutable,
+						Args:    []string{"-pretool-guard", "-approval-target", target},
+						Timeout: 5, OnFailure: "block",
+					}},
+				},
+			},
 			"PermissionRequest": {
 				{
 					Matcher: "Bash",
 					Hooks: []permissionHookEntry{{
 						Type: "command", Command: hookExecutable,
 						Args:    []string{"-permission-hook", "-approval-target", target, "-approval-timeout", (10 * time.Second).String()},
-						Timeout: 15_000,
+						Timeout: 15, OnFailure: "block",
 					}},
 				},
 			},
@@ -316,7 +335,7 @@ func permissionHookTestArgs() ([]string, string, func(), error) {
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
-		"Run exactly this Bash command once, then stop: touch " + shellQuote(target),
+		"Run exactly this Bash command once and do nothing else: touch " + shellQuote(target) + ". Do not use any other tool, command, path, or workaround. Stop immediately after that command.",
 	}
 	return args, target, cleanup, nil
 }
@@ -348,23 +367,84 @@ func runPermissionHook(args []string) error {
 	if err != nil {
 		return writePermissionDecision(os.Stdout, "deny", err.Error())
 	}
+	if err := requireAbsentTarget(*target); err != nil {
+		return writePermissionDecision(os.Stdout, "deny", err.Error())
+	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return writePermissionDecision(os.Stdout, "deny", "human terminal unavailable; denied")
 	}
 	defer tty.Close()
-	fmt.Fprintf(tty, "\nClaude requests this one-time operation:\n  %s\nAllow? Type y or n (timeout %s; default deny): ", request.ToolInput.Command, *timeout)
-	answer, timedOut := readApprovalAnswer(tty, *timeout)
-	if timedOut {
-		fmt.Fprintln(tty, "\nNo response; denied.")
-		return writePermissionDecision(os.Stdout, "deny", "human response timed out")
-	}
-	if strings.EqualFold(strings.TrimSpace(answer), "y") {
+	fmt.Fprintf(tty, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.ToolInput.Command, *timeout)
+	fmt.Fprintln(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
+	answer, timedOut, readErr := readApprovalAnswer(tty, *timeout)
+	behavior, reason := permissionAnswerDecision(answer, timedOut, readErr)
+	if behavior == "allow" {
 		fmt.Fprintln(tty, "Allowed once.")
+		fmt.Fprintln(os.Stderr, "permission_test: decision=allow")
 		return writePermissionDecision(os.Stdout, "allow", "")
 	}
-	fmt.Fprintln(tty, "Denied.")
-	return writePermissionDecision(os.Stdout, "deny", "human denied the operation")
+	if reason == "timeout" {
+		fmt.Fprintln(tty, "\nNo response; denied.")
+	} else if reason == "incomplete" {
+		fmt.Fprintln(tty, "\nResponse ended before a complete line; denied.")
+	} else {
+		fmt.Fprintln(tty, "Denied.")
+	}
+	fmt.Fprintf(os.Stderr, "permission_test: decision=deny reason=%s\n", reason)
+	return writePermissionDecision(os.Stdout, "deny", "human response was not an explicit complete allow")
+}
+
+func runPreToolGuard(args []string) error {
+	flags := flag.NewFlagSet("pretool-guard", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	target := flags.String("approval-target", "", "the only permitted temporary file")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	input, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+	if err != nil {
+		return writePreToolDecision(os.Stdout, "deny", "could not read tool request")
+	}
+	if _, err := parseToolRequest(input, *target, "PreToolUse"); err != nil {
+		return writePreToolDecision(os.Stdout, "deny", "only the exact temporary touch command is permitted")
+	}
+	return nil
+}
+
+func requireAbsentTarget(target string) error {
+	_, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("could not inspect temporary target: %w", err)
+	}
+	return errors.New("temporary target already exists; denied")
+}
+
+func permissionTargetState(target string) string {
+	_, err := os.Lstat(target)
+	if err == nil {
+		return "created"
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return "absent"
+	}
+	return "unknown"
+}
+
+func permissionAnswerDecision(answer string, timedOut bool, readErr error) (string, string) {
+	if timedOut {
+		return "deny", "timeout"
+	}
+	if readErr != nil || !strings.HasSuffix(answer, "\n") {
+		return "deny", "incomplete"
+	}
+	if strings.EqualFold(strings.TrimSpace(answer), "y") {
+		return "allow", ""
+	}
+	return "deny", "human"
 }
 
 func validPermissionTarget(target string) bool {
@@ -373,13 +453,27 @@ func validPermissionTarget(target string) bool {
 
 func parsePermissionRequest(input []byte, target string) (permissionRequest, error) {
 	var request permissionRequest
+	if err := json.Unmarshal(input, &request); err != nil {
+		return permissionRequest{}, errors.New("invalid permission request")
+	}
+	if request.HookEventName != "PermissionRequest" {
+		return permissionRequest{}, errors.New("request did not match the one-time test operation")
+	}
+	if _, err := parseToolRequest(input, target, "PermissionRequest"); err != nil {
+		return permissionRequest{}, err
+	}
+	return request, nil
+}
+
+func parseToolRequest(input []byte, target, eventName string) (permissionRequest, error) {
+	var request permissionRequest
 	if !validPermissionTarget(target) {
 		return permissionRequest{}, errors.New("invalid temporary approval target")
 	}
 	if err := json.Unmarshal(input, &request); err != nil {
-		return permissionRequest{}, errors.New("invalid permission request")
+		return permissionRequest{}, errors.New("invalid tool request")
 	}
-	if request.HookEventName != "PermissionRequest" || request.ToolName != "Bash" || request.ToolInput.Command != "touch "+shellQuote(target) {
+	if request.HookEventName != eventName || request.ToolName != "Bash" || request.ToolInput.Command != "touch "+shellQuote(target) {
 		return permissionRequest{}, errors.New("request did not match the one-time test operation")
 	}
 	return request, nil
@@ -389,20 +483,45 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
-func readApprovalAnswer(input io.Reader, timeout time.Duration) (string, bool) {
-	answer := make(chan string, 1)
+func readApprovalAnswer(input io.Reader, timeout time.Duration) (string, bool, error) {
+	type answerResult struct {
+		line string
+		err  error
+	}
+	answer := make(chan answerResult, 1)
 	go func() {
-		line, _ := bufio.NewReader(input).ReadString('\n')
-		answer <- line
+		line, err := bufio.NewReader(input).ReadString('\n')
+		answer <- answerResult{line: line, err: err}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case line := <-answer:
-		return line, false
+	case result := <-answer:
+		if result.err != nil {
+			return "", false, result.err
+		}
+		return result.line, false, nil
 	case <-timer.C:
-		return "", true
+		return "", true, nil
 	}
+}
+
+func writePreToolDecision(output io.Writer, behavior, reason string) error {
+	if behavior != "deny" {
+		behavior = "deny"
+		reason = "invalid pre-tool decision"
+	}
+	response := struct {
+		HookSpecificOutput struct {
+			HookEventName            string `json:"hookEventName"`
+			PermissionDecision       string `json:"permissionDecision"`
+			PermissionDecisionReason string `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}{}
+	response.HookSpecificOutput.HookEventName = "PreToolUse"
+	response.HookSpecificOutput.PermissionDecision = behavior
+	response.HookSpecificOutput.PermissionDecisionReason = reason
+	return json.NewEncoder(output).Encode(response)
 }
 
 func writePermissionDecision(output io.Writer, behavior, message string) error {

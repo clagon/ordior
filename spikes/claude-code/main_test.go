@@ -241,18 +241,106 @@ func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 		{name: "unexpected input", input: "always\n", timeout: time.Second, wantText: "always\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			answer, timedOut := readApprovalAnswer(strings.NewReader(test.input), test.timeout)
-			if answer != test.wantText || timedOut != test.wantWait {
-				t.Fatalf("readApprovalAnswer() = (%q, %t)", answer, timedOut)
+			answer, timedOut, err := readApprovalAnswer(strings.NewReader(test.input), test.timeout)
+			if answer != test.wantText || timedOut != test.wantWait || err != nil {
+				t.Fatalf("readApprovalAnswer() = (%q, %t, %v)", answer, timedOut, err)
 			}
 		})
 	}
+	for _, test := range []struct {
+		name  string
+		input string
+	}{
+		{name: "partial allow at EOF", input: "y"},
+		{name: "empty EOF"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			answer, timedOut, err := readApprovalAnswer(strings.NewReader(test.input), time.Second)
+			if answer != "" || timedOut || !errors.Is(err, io.EOF) {
+				t.Fatalf("incomplete answer = (%q, %t, %v), want EOF denial", answer, timedOut, err)
+			}
+			if behavior, _ := permissionAnswerDecision(answer, timedOut, err); behavior != "deny" {
+				t.Fatalf("incomplete answer decision = %q, want deny", behavior)
+			}
+		})
+	}
+	answer, timedOut, err := readApprovalAnswer(errorReader{}, time.Second)
+	if answer != "" || timedOut || err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("read failure = (%q, %t, %v), want a non-EOF error", answer, timedOut, err)
+	}
 	reader, writer := io.Pipe()
-	answer, timedOut := readApprovalAnswer(reader, time.Millisecond)
+	answer, timedOut, err = readApprovalAnswer(reader, time.Millisecond)
 	_ = reader.Close()
 	_ = writer.Close()
-	if answer != "" || !timedOut {
-		t.Fatalf("no response = (%q, %t), want timeout", answer, timedOut)
+	if answer != "" || !timedOut || err != nil {
+		t.Fatalf("no response = (%q, %t, %v), want timeout", answer, timedOut, err)
+	}
+	if behavior, reason := permissionAnswerDecision(answer, timedOut, err); behavior != "deny" || reason != "timeout" {
+		t.Fatalf("no response decision = (%q, %q), want deny/timeout", behavior, reason)
+	}
+	for _, test := range []struct {
+		answer string
+		want   string
+	}{
+		{answer: "y\n", want: "allow"},
+		{answer: "Y\n", want: "allow"},
+		{answer: "n\n", want: "deny"},
+		{answer: "always\n", want: "deny"},
+		{answer: "y", want: "deny"},
+	} {
+		if got, _ := permissionAnswerDecision(test.answer, false, nil); got != test.want {
+			t.Errorf("permissionAnswerDecision(%q) = %q, want %q", test.answer, got, test.want)
+		}
+	}
+}
+
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+func TestPreToolGuardAllowsOnlyExactTemporaryTouch(t *testing.T) {
+	target := filepath.Join(os.TempDir(), "ordior-permission-test", "approved.txt")
+	valid := `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":` + commandJSONString(t, "touch "+shellQuote(target)) + `}}`
+	if _, err := parseToolRequest([]byte(valid), target, "PreToolUse"); err != nil {
+		t.Fatalf("exact pre-tool request rejected: %v", err)
+	}
+	for _, input := range []string{
+		strings.Replace(valid, "PreToolUse", "PermissionRequest", 1),
+		strings.Replace(valid, commandJSONString(t, "touch "+shellQuote(target)), commandJSONString(t, "touch "+shellQuote(target)+"; id"), 1),
+		strings.Replace(valid, `"Bash"`, `"Read"`, 1),
+		`{`,
+	} {
+		var output bytes.Buffer
+		if _, err := parseToolRequest([]byte(input), target, "PreToolUse"); err == nil {
+			t.Fatalf("unexpected pre-tool request accepted: %s", input)
+		}
+		if err := writePreToolDecision(&output, "deny", "blocked"); err != nil || !strings.Contains(output.String(), `"permissionDecision":"deny"`) {
+			t.Fatalf("pre-tool deny response = %q (%v)", output.String(), err)
+		}
+	}
+}
+
+func TestPermissionTargetStateIsCheckedBeforeAndAfterApproval(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "ordior-permission-review-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+	target := filepath.Join(tempDir, "approved.txt")
+	if permissionTargetState(target) != "absent" {
+		t.Fatalf("initial target state = %q, want absent", permissionTargetState(target))
+	}
+	if err := requireAbsentTarget(target); err != nil {
+		t.Fatalf("absent target rejected: %v", err)
+	}
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if permissionTargetState(target) != "created" {
+		t.Fatalf("final target state = %q, want created", permissionTargetState(target))
+	}
+	if err := requireAbsentTarget(target); err == nil {
+		t.Fatal("existing target passed the pre-approval absence check")
 	}
 }
 
@@ -282,9 +370,14 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := settings.Hooks["PermissionRequest"][0].Hooks[0]
-	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15_000 || !containsArg(entry.Args, target) {
+	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) {
 		cleanup()
 		t.Fatalf("temporary PermissionRequest hook = %#v", entry)
+	}
+	preTool := settings.Hooks["PreToolUse"][0].Hooks[0]
+	if preTool.Type != "command" || preTool.Timeout != 5 || preTool.OnFailure != "block" || !containsArg(preTool.Args, target) {
+		cleanup()
+		t.Fatalf("temporary PreToolUse guard = %#v", preTool)
 	}
 	for _, expected := range []string{"--restricted", "--settings", settingsPath, "--strict-mcp-config", "--tools", "Bash", "--permission-mode", "default", "--permission-prompts", "none"} {
 		if !containsArg(args, expected) {

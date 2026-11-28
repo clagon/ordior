@@ -43,19 +43,22 @@ JSONL
 
 `-permission-hook-test` は公式CLIの`PermissionRequest` command hookを使った小さな実地検証である。開始時にOSの一時ディレクトリ（通常は`/tmp`）へ専用の0700一時ディレクトリと0600 settings JSONを作り、Hook実行ファイルはこのGoプロセス自身を指定する。終了時に設定とテストファイルを含む一時ディレクトリを削除する。
 
-次のコマンドはモデル要求を送るため、このPR作業中には実行していない。人間が正規ログイン済みのClaude Code環境で実行すると、`Bash touch <専用一時パス>`の許可をHookが要求する。`y`で一回だけ許可、`n`で拒否、10秒間応答しない場合は拒否する。各実行の最後に`permission_test: target_created=true/false`を表示する。allowでのみtrueとなるのが期待値である。承認質問が表示されなかったのにtrueとなった場合は、管理ポリシーなどが操作を許可した可能性があるため、有効なHook検証とは数えず報告する。
+次のコマンドはモデル要求を送るため、このPR作業中には実行していない。人間が正規ログイン済みのClaude Code環境で実行し、Hookの質問で`y`、`n`、または何も入力せず10秒待つ試験をそれぞれ行う。`y`は一回だけ許可、`n`と無応答は拒否となる。各実行の最後に`permission_test: target_state=created|absent|unknown`を表示する。質問に表示される`Before: target absent`、Hookが返した判断、最後の状態を記録する。質問が表示されなかった場合、または状態が`unknown`の場合は有効な結果として扱わない。各コマンド実行はモデル要求を発生させる。
 
 ```sh
+cd spikes/claude-code
 GO111MODULE=off go run . -permission-hook-test -cli claude
 ```
 
 次の境界を実装と回帰テストで固定している。
 
-- Hookは`hook_event_name=PermissionRequest`、`tool_name=Bash`、要求commandがテスト固有の`touch <専用パス>`と完全一致する場合だけ人間へ尋ねる。不一致・不正JSON・TTYが開けない場合はdenyを返す。
+- `PreToolUse` HookはBash要求ごとに呼ばれ、テスト固有の`touch <専用パス>`との完全一致だけを通常の権限判断へ進める。それ以外のBash要求、不正JSON、Hook入力エラーはdenyする。CLIの作業ディレクトリも専用一時ディレクトリにする。
+- `PermissionRequest` HookはClaude Codeが権限判断を必要とした要求でのみ呼ばれる。Hookが要求を完全一致で確認し、対象ファイルがまだ存在しないことを確認してから人間へ尋ねる。
 - Hookは要求JSONをstdinから読み、応答は`hookSpecificOutput.hookEventName=PermissionRequest`と`decision.behavior=allow|deny`でstdoutへ返す。`updatedPermissions`は返さないため許可ルールは保存しない。
 - 人間への質問はHookプロセスが`/dev/tty`を直接開いて表示する。Claude CLIのstdinはJSON入力に使われるため、Hook応答は人間のTTY入力だけから受け付ける。
-- `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`によりHookが判断を返さない場合はCLI側でも拒否する。管理ポリシーはCLI側で維持される。
-- このHookの無応答は10秒後に明示的denyとなる。Claude CodeがHookを起動しない、または一時設定を受理しない場合は実地検証失敗として記録し、ファイル状態を確認する。専用パス以外のファイル操作はHookがdenyする。
+- `--restricted --settings <一時JSON> --strict-mcp-config --tools Bash`で起動し、ユーザー/プロジェクト/ローカル設定とMCP接続を避ける。`--permission-prompts none`に加え、両Hookの`onFailure: block`でprompt fallbackとHook起動失敗時の実行を防ぐ。Claudeの作業ディレクトリはHookとテスト対象だけを置く専用一時領域で、プロンプトも固定の一回の操作に限定する。管理ポリシーはCLI側で維持される。
+- Hook timeoutは公式契約どおり秒単位で設定する。Hook実行は15秒、TTYの人間応答待ちは10秒であり、異なるタイマーとしている。
+- これはCLI Hookによる検証であり、OSレベルの隔離ではない。専用ディレクトリとHookは意図しない要求を抑止・検出するためのものとして扱い、承認質問なしに対象が作成された場合は管理ポリシー等による可能性を記録して検証を無効とする。
 
 `PermissionRequest`はtool使用の許可判断向けHookで、`AskUserQuestion`への回答を表すものではない。人間入力は上記のstream-json turnとして別に確認する。SDKの`canUseTool`は別候補だが、この検証では依存・ランタイムを追加しない。
 
@@ -93,14 +96,14 @@ GO111MODULE=off go run . -resume SESSION_ID -prompt 'Reply with exactly: resumed
 - `-resume` はCLIの `--resume SESSION_ID` に対応する。`-interrupt-after` はSIGINT、`-kill-after` は強制終了を送り、後者は意図的に非ゼロ終了する。
 - `dontAsk` は確認が必要な要求を拒否する。設定ルールや読み取り専用操作は許可される場合があり、OS隔離の代替にはならない。
 - `-stream-input` はstdinをCLIへ転送し、`--input-format stream-json` を指定する。
-- `-permission-hook-test`は短命の一時設定にcommand型`PermissionRequest` Hookを登録する。Hookは要求を完全一致で検証し、TTYからの一回のy/n回答を受ける。未応答・不一致・TTY不在・不正要求はdenyし、許可ルールは保存しない。
+- `-permission-hook-test`は短命の一時設定にcommand型`PreToolUse` / `PermissionRequest` Hookを登録する。PreToolUseは固定コマンド以外をdenyし、PermissionRequestはTTYからの一回のy/n回答を受ける。未応答・不一致・TTY不在・不正要求はdenyし、Hook failureはblockする。許可ルールは保存しない。
 
 Codex App Server検証と共通なのはGoから公式CLIを起動すること、stdout/stderrの分離、セッション識別子と終了状態の観測、タイムアウトとプロセス停止の扱い。Claude Code固有なのは `-p` / stream-jsonイベント形式、`--resume`、権限モード・許可ツール指定、認証/サブスクリプションのCLI状態である。共通アダプター、永続化、承認UIは含めない。
 
 ## 公式資料
 
 - [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
-- [Claude Code Hooks reference: PermissionRequest](https://code.claude.com/docs/en/hooks#permissionrequest)
+- [Claude Code Hooks reference: PreToolUse and PermissionRequest](https://code.claude.com/docs/en/hooks#pretooluse)
 - [Run Claude Code programmatically](https://code.claude.com/docs/en/headless)
 - [Configure permissions](https://code.claude.com/docs/en/permissions)
 - [Claude Agent SDK](https://docs.anthropic.com/en/docs/claude-code/sdk)
