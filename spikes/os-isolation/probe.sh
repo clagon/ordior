@@ -91,6 +91,7 @@ chmod 600 "$outside/fake-secret.txt"
 printf 'host-tmp-only\n' >"$root/host-tmp-sentinel"
 
 endpoint_pid=''
+endpoint_start=''
 process_unit=''
 scope_cleanup_failed=0
 
@@ -108,6 +109,33 @@ member_present() {
   identity_state "$pid" "$start" >/dev/null
 }
 
+endpoint_present() {
+  local actual
+  [[ "$endpoint_pid" =~ ^[0-9]+$ && "$endpoint_start" =~ ^[0-9]+$ ]] || return 1
+  actual=$(awk -v expected="$endpoint_start" \
+    '{sub(/^.*\) /, ""); if ($20 == expected) print $1}' "/proc/$endpoint_pid/stat" 2>/dev/null || true)
+  [[ -n "$actual" ]]
+}
+
+wait_endpoint_limited() {
+  [[ -n "$endpoint_pid" ]] || return 0
+  if [[ ! "$endpoint_pid" =~ ^[0-9]+$ || ! "$endpoint_start" =~ ^[0-9]+$ ]]; then
+    echo 'UNRECOVERED: endpoint process identity could not be established' >&2
+    return 1
+  fi
+  for _ in $(seq 1 160); do
+    if ! endpoint_present; then
+      wait "$endpoint_pid" 2>/dev/null || true
+      endpoint_pid=''
+      endpoint_start=''
+      return 0
+    fi
+    sleep .05
+  done
+  echo 'UNRECOVERED: endpoint exceeded its bounded lifetime' >&2
+  return 1
+}
+
 scope_members_present() {
   local file
   for file in "$root"/systemd-pids.txt "$root"/systemd-pids.txt.child "$root"/systemd-pids.txt.grandchild; do
@@ -116,29 +144,39 @@ scope_members_present() {
   return 1
 }
 
+systemd_unit_stopped() {
+  local state jobs load active
+  state=$(systemctl --user show "$process_unit" -p LoadState -p ActiveState --value 2>/dev/null) || return 1
+  load=${state%%$'\n'*}
+  active=${state#*$'\n'}
+  [[ "$load" == not-found || ( "$load" == loaded && ( "$active" == inactive || "$active" == failed ) ) ]] || return 1
+  jobs=$(systemctl --user list-jobs --no-legend "$process_unit" 2>/dev/null) || return 1
+  [[ -z "$jobs" ]]
+}
+
+stop_process_unit_limited() {
+  [[ -n "$process_unit" ]] || return 0
+  systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1 || true
+  systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do
+    systemd_unit_stopped && return 0
+    sleep .05
+  done
+  echo 'UNRECOVERED: transient service state or pending job could not be confirmed stopped' >&2
+  return 1
+}
+
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   if [[ -n "$process_unit" ]]; then
-    if systemctl --user is-active --quiet "$process_unit" 2>/dev/null; then
-      if ! systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1; then
-        systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
-      fi
-    fi
-    for _ in $(seq 1 60); do
-      systemctl --user is-active --quiet "$process_unit" 2>/dev/null || break
-      sleep .05
-    done
-    if systemctl --user is-active --quiet "$process_unit" 2>/dev/null; then
-      echo 'UNRECOVERED: transient systemd service remains active after bounded cleanup' >&2
-      scope_cleanup_failed=1
-    fi
+    stop_process_unit_limited || scope_cleanup_failed=1
   fi
   if scope_members_present; then
     echo 'UNRECOVERED: a recorded transient-service process identity remains present' >&2
     scope_cleanup_failed=1
   fi
-  [[ -z "$endpoint_pid" ]] || { kill "$endpoint_pid" 2>/dev/null || true; wait "$endpoint_pid" 2>/dev/null || true; }
+  wait_endpoint_limited || scope_cleanup_failed=1
   if (( scope_cleanup_failed == 0 )); then
     rm -rf -- "$root"
   else
@@ -259,31 +297,44 @@ if systemctl --user show -p ControlGroup >/dev/null 2>&1; then
   process_unit="ordior-os-isolation-${BASHPID}-${RANDOM}.service"
   scope_pids="$root/systemd-pids.txt"
   if systemd-run --user --no-block --unit "$process_unit" --collect --quiet python3 "$root/tree.py" "$scope_pids" >/dev/null 2>&1; then
+    process_started=0
     for _ in $(seq 1 150); do
-      [[ -s "$scope_pids" && -s "$scope_pids.child" && -s "$scope_pids.grandchild" ]] && break
-      systemctl --user show "$process_unit" >/dev/null 2>&1 || { sleep .02; continue; }
+      unit_state=$(systemctl --user show "$process_unit" -p LoadState -p ActiveState --value 2>/dev/null) || {
+        sleep .02
+        continue
+      }
+      unit_load=${unit_state%%$'\n'*}
+      unit_active=${unit_state#*$'\n'}
+      if [[ "$unit_load" == loaded && "$unit_active" == active && \
+        -s "$scope_pids" && -s "$scope_pids.child" && -s "$scope_pids.grandchild" ]]; then
+        process_started=1
+        break
+      fi
+      [[ "$unit_active" == failed ]] && break
       sleep .02
     done
-    if [[ -s "$scope_pids" && -s "$scope_pids.child" && -s "$scope_pids.grandchild" ]]; then
-      if ! systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1; then
-        echo 'service-wide stop: UNRECOVERED (systemd rejected kill)' >&2
-        systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
-      fi
+    if (( process_started == 1 )); then
+      unit_stopped=1
+      stop_process_unit_limited || unit_stopped=0
       for _ in $(seq 1 60); do
         scope_members_present || break
         sleep .05
       done
-      if scope_members_present; then
+      if scope_members_present || (( unit_stopped == 0 )); then
         echo 'service-wide stop: UNRECOVERED (recorded process identity still present)' >&2
         scope_cleanup_failed=1
       else
         echo 'transient service stop and process identity check: PASS'
+        process_unit=''
       fi
     else
-      echo 'transient service test: UNAVAILABLE (worker identities were not published)'
-      systemctl --user kill --kill-whom=all --signal=SIGKILL "$process_unit" >/dev/null 2>&1 || {
-        systemctl --user --no-block stop "$process_unit" >/dev/null 2>&1 || scope_cleanup_failed=1
-      }
+      echo 'transient service test: NOT RUN (active state and all process identities were not confirmed)'
+      if stop_process_unit_limited && ! scope_members_present; then
+        process_unit=''
+      else
+        scope_cleanup_failed=1
+        exit 1
+      fi
     fi
   else
     echo 'transient service test: NOT RUN (systemd-run could not start)'
@@ -294,7 +345,9 @@ fi
 
 echo '== Local network endpoint controls =='
 cat >"$root/endpoint.py" <<'PY'
-import socket, sys
+import os, socket, sys, time
+identity = open('/proc/self/stat').read().split(') ', 1)[1].split()[19]
+with open(sys.argv[2], 'w') as f: f.write(f'{os.getpid()} {identity}\n')
 try:
     server = socket.socket()
     server.bind(('127.0.0.1', 0))
@@ -303,14 +356,24 @@ try:
 except OSError as e:
     with open(sys.argv[1] + '.error', 'w') as f: f.write(f'{type(e).__name__} errno={e.errno}')
     raise SystemExit(1)
-for _ in range(3):
-    server.settimeout(3)
-    try: client, _ = server.accept()
-    except TimeoutError: break
-    client.recv(256)
-    client.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nprobe\n')
-    client.close()
-server.close()
+deadline = time.monotonic() + 6
+try:
+    for _ in range(3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: break
+        server.settimeout(remaining)
+        try: client, _ = server.accept()
+        except TimeoutError: break
+        try:
+            client.settimeout(min(1, max(.01, deadline - time.monotonic())))
+            client.recv(256)
+            client.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\nprobe\n')
+        except (TimeoutError, OSError):
+            pass
+        finally:
+            client.close()
+finally:
+    server.close()
 PY
 cat >"$root/network-client.py" <<'PY'
 import errno, socket, sys
@@ -330,8 +393,13 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1) as s:
     if b'probe' not in s.recv(128): raise SystemExit(1)
 PY
 }
-if python3 "$root/endpoint.py" "$root/port" >/dev/null 2>&1 & then
+if python3 "$root/endpoint.py" "$root/port" "$root/endpoint.identity" >/dev/null 2>&1 & then
   endpoint_pid=$!
+  for _ in $(seq 1 100); do [[ -s "$root/endpoint.identity" ]] && break; sleep .01; done
+  if [[ -s "$root/endpoint.identity" ]]; then
+    read -r recorded_endpoint_pid endpoint_start <"$root/endpoint.identity"
+    [[ "$recorded_endpoint_pid" == "$endpoint_pid" ]] || endpoint_start=''
+  fi
   for _ in $(seq 1 100); do [[ -s "$root/port" || -s "$root/port.error" ]] && break; sleep .01; done
   if [[ -s "$root/port" ]]; then
     port=$(cat "$root/port")
@@ -372,7 +440,7 @@ if python3 "$root/endpoint.py" "$root/port" >/dev/null 2>&1 & then
       else
         echo 'isolated endpoint connection: NOT RUN (file sandbox prerequisites unavailable)'
       fi
-      wait "$endpoint_pid" 2>/dev/null || true; endpoint_pid=''
+      if ! wait_endpoint_limited; then scope_cleanup_failed=1; fi
     else
       echo 'network endpoint: NOT RUN (host positive control failed before isolation attempt)'
     fi
