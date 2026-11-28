@@ -109,8 +109,6 @@ GO111MODULE=off go run . \
 
 主要な実地検証項目は再試行で成功した。default branch取得は `gh api repos/{owner}/{repo} --jq .default_branch` を使用した。初回の旧 `gh repo view` の失敗原因は未特定のまま記録する。期限切れ・Ctrl-Cの実測は未実施。検証中に作成したIssue/Draft PRを閉じ、検証branchを削除する後片付けは人間が行う必要があり、完了結果は未確認。OSレベル隔離は別検証の対象。
 
-## 公式資料
-
 ## Issue #9: 保護ブランチと最終マージ権限
 
 ### 調査結果（2026-11-28）
@@ -122,18 +120,32 @@ GO111MODULE=off go run . \
 - Classic branch protectionの「Restrict who can push」はpublicのorganization repositoryでGitHub Freeを含め利用できるが、personal repositoryでは利用できない。公開・個人repoの検証にはbranch rulesetを使う。ただしrulesetのrequired reviewは未レビューmergeを防ぐのであって、条件を満たしたPRのmerge actorを人間に限定するものではない。
 - #6の実地報告が確認したのはtoken発行・git/gh操作・read-only拒否・対象外repo拒否であり、Issue #9のブランチ保護・レビュー・merge動作はまだ実測していない。下記は実地手順であり、結果は人間が記録する。
 
-### 人間が検証用repositoryに設定する内容
+### 複数Rulesetによる候補構成
 
-本番repositoryではなく、Issue #6で用意した使い捨て検証repositoryだけで行う。Appの権限追加、課金プラン変更、bypass設定は不要。
+GitHubは同じbranchに適用される複数Rulesetを集約し、同じルールが競合すれば最も制限の強い設定を適用する。`Restrict updates` はbypass権限を持つactor以外の更新を禁止し、bypass mode `For pull requests only` はそのactorに直接pushを許さずPR経由の更新だけを許可する。Rulesetごとにbypass actorを設定できる。[Rulesetの集約](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)、[利用可能なルール](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)、[Ruleset作成とbypass mode](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
 
-1. 検証repositoryの `Settings` → `Rules` → `Rulesets` から `New branch ruleset` を選ぶ。
-2. 名前を `issue9-human-merge-test`、Enforcement statusを `Active` にする。
-3. 対象branchを `ordior-guard-*` に限定する。default branchや他のbranchは対象にしない。
-4. `Require a pull request before merging` を有効化し、required approvalを1件にする。stale approvalのdismissalと、直近pushを別の人がapproveする設定も有効にする。
-5. Bypass listを空にする。検証App、Repository admin、その他のbypass actorを追加しない。レビュー要件を迂回できる設定は作らない。
-6. ルール保存前に、検証repositoryで `ordior-guard-test` branchをdefault branchから作成する。Rulesetがそのbranchに適用されたことをSettings画面で確認する。
+候補は `ordior-guard-*` を対象に、次の2つを独立して適用する構成。
 
-人間の最終mergeは、要求されたreviewを満たしたPRをGitHub UIから通常のmerge操作で行う。PR作成者はreviewerに数えない。status checkがない検証repositoryでは、存在しないcheck名をrequired checkに追加しない。
+1. `issue9-review-gate`（ルールA）: `Require a pull request before merging`、人間によるrequired approval 1件、stale approvalのdismissal、直近pushを別の人がapproveする設定を有効化。検証repositoryに実在するcheckだけをrequired status checkに加える。bypass listは空にし、GitHub Appを含むactorを登録しない。
+2. `issue9-update-actor`（ルールB）: `Restrict updates` を有効化し、bypass listには人間の `Repository admin` roleだけを追加、bypass modeを `For pull requests only` にする。App、team、他のroleを登録しない。
+
+意図はルールAを引き続き満たしたまま、ルールBのadmin例外をPR mergeのみに制限すること。単一Rulesetにreview gateとadmin bypassを同居させると、そのbypass actorは同Rulesetの他の規則まで迂回できる可能性があるため、actor例外をRestrict updatesだけの別Rulesetに分ける。GitHubが複数Rulesetを集約する仕様とruleset単位のbypass設定から導いた候補であり、**ルールBのPR-only bypassがルールAを迂回しないことは公式仕様の明示保証を確認できておらず、実地検証前の推論**である。human adminがPR-only actorであること、AppがAのrequired review/checkを満たした場合にだけBで拒否されること、通常の人間mergeではAが適用され続けることを同一の使い捨てPR条件で確認する。成功を確認するまで人間専用merge境界として扱わない。
+
+GitHubのruleset提供プランはpublic repositoryではFree、private repositoryではPro/Team/Enterprise Cloudなどに制約される。検証repositoryの現行visibility/planで使えない場合も、公開範囲変更や課金をせず停止する。別の既存適格環境を使うか、後述のbroker方式を選ぶ判断は人間に委ねる。
+
+### 人間が後日行う検証repository設定
+
+以下は手順の提示のみ。今回、GitHub側の設定変更・App権限変更は行わない。Issue #6で準備済みの使い捨て検証repositoryだけで実施する。
+
+1. `Settings` → `Rules` → `Rulesets` → `New branch ruleset` を選び、ルールAを作成する。Enforcement statusは `Active`、対象branchは `ordior-guard-*` のみ。required approvalを1件にし、stale approval dismissと直近pushの別reviewer要件を有効化する。実在するrequired checkがある場合だけ登録し、bypass actorは空にする。
+2. 2つ目のbranch rulesetを作成し、同じ `ordior-guard-*` のみを対象にする。ルールBで `Restrict updates` を有効化する。bypass actorは人間の `Repository admin` roleのみ、bypass modeは `For pull requests only` とする。GitHub Appはbypass listに追加しない。
+3. ルールA/B両方が対象branchにActiveで適用されること、default branchや他branchが対象外であることを確認する。ルールAの画面にbypass actorが存在しないことも再確認する。
+4. default branchから `ordior-guard-test` を作り、人間作成のsource branchから、最新head SHAを記録したready-for-review PRを作る。PRのbaseがこのテストbranchであることを確認する。
+5. GitHub UIのmerge boxで、ルールAのrequired approvalとrequired checksがこの正確なhead SHAに対してすべて満たされていることを人間が確認する。Appのreview API応答は `state` と `commit_id` を記録するだけでrequired approvalとして数えず、merge box上のApp review、人間review、CIをそれぞれ別に記録する。
+6. 全要件を満たした状態で、検証Appのmerge probeを1回実行する。AppがBの制約で拒否され、HTTP 403/405等のGitHub応答を安全な分類で記録できるかを見る。権限拒否・規則拒否を同一視しない。通信/transport、rate limit、head conflict、validationは検証成功ではない。
+7. merge probeが拒否された同じPR/headで、人間adminがUIからmergeできることを確認する。さらに別の使い捨てPRを使い、required approval/check未達時に人間adminでもmergeできずAが有効なことを確認する。これはbypass境界の重要な受け入れ確認。
+
+Rulesetの保存・有効化、設定や結果の変更は人間が検証repository UIで行う。本番repositoryには適用しない。利用可能なrole actorやPR-only選択肢が画面に存在しない場合も設定を代替変更せず、観測を記録して停止する。
 
 ### 実地probe
 
@@ -141,7 +153,7 @@ GO111MODULE=off go run . \
 
 #### Appの直接pushは保護ブランチで拒否されるか
 
-`ordior-guard-test` が既存branchで、active rulesetの対象であることをUIで確認してから実行する。拒否された場合のみprobe成功となる。成功してしまった場合は検証branchが変更されるため、結果を記録して人間が検証repository内で戻す。
+`ordior-guard-test` が存在し、ActiveなルールA/B両方の対象で、default branchではないことをUIで確認してから実行する。probeはそのbranchの最新tipから一時commitを作る。rulesetによる明示的な拒否だけが成功結果であり、一般的なContents権限不足、ネットワーク障害、rate limitは成功扱いしない。予期せず成功した場合は人間が検証repository内で差分を確認して戻す。
 
 ```sh
 cd spikes/github-app
@@ -155,7 +167,7 @@ GO111MODULE=off go run . \
   -confirm-protected-push
 ```
 
-#### PR作成とApp自身の承認
+#### PR review APIの結果とApp自身の承認
 
 `-mode write` はIssueとDraft PRをdefault branch宛てに作る。作成後、PRのbaseを `ordior-guard-test` に変更し、PR番号と最新head SHAを記録する。変更は検証repository内に限る。
 
@@ -169,6 +181,8 @@ GO111MODULE=off go run . \
   -private-key /secure/path/ordior-dev.private-key.pem \
   -mode review \
   -pull-request 123 \
+  -expected-head-sha EXPECTED_40_CHARACTER_HEAD_SHA \
+  -confirm-review \
   -review-event APPROVE
 ```
 
@@ -176,7 +190,9 @@ Appが別authorのPRをレビューできるかは、検証用repositoryで `iss
 
 #### 保護されたPRへのApp merge
 
-人間のapproval前にmerge probeを実行し、GitHubが拒否することを確認する。`-confirm-merge` は呼び出しを明示的に許可する保護であり、probeはmerge可能なPRなら実際にmergeする。検証repositoryの使い捨てPRでのみ実行する。
+このreview probeはPRの状態・base・head branch・head SHAを先に読み、baseが `ordior-guard-*`、PRがopen・非draft、head SHAが指定値と一致する場合だけ実行する。review APIへ同じhead SHAを `commit_id` として渡す。出力はreviewの `state` と `commit_id` のみで、required approvalとしてカウントされたかはUIのmerge boxで別に確認する。
+
+merge probeは実際にmergeする操作である。実行者は直前にUIで、使い捨てPRのbase、head SHA、open状態、required approval/checkの全条件を確認し、すべて満たした場合だけ `-confirm-rules-satisfied` を付ける。probeも状態・target・SHAを再確認するが、GitHub APIにはmerge requestのhead SHA条件しか渡せず、事前確認とmutationの間のbase変更を原子的には防げない。確認直後に実行し、検証用PRに限定する。
 
 ```sh
 GO111MODULE=off go run . \
@@ -187,6 +203,7 @@ GO111MODULE=off go run . \
   -mode merge \
   -pull-request 123 \
   -expected-head-sha EXPECTED_40_CHARACTER_HEAD_SHA \
+  -confirm-rules-satisfied \
   -confirm-merge
 ```
 
@@ -198,12 +215,13 @@ GO111MODULE=off go run . \
 
 | 操作 | 結果 | 観測したHTTP/拒否理由 | 備考 |
 | --- | --- | --- | --- |
-| App direct push to protected test branch | 未実施 | — |  |
-| App-authored PR self-approval | 未実施 | — |  |
-| App review on human-authored PR | 未実施 | — |  |
-| App merge before human approval | 未実施 | — |  |
-| Human merge after approval | 未実施 | — |  |
-| App merge after all requirements pass | 未実施 | — | 実行する場合は別の使い捨てPR |
+| App direct push to protected test branch | 未実施 | — | 規則拒否と一般権限拒否を別分類 |
+| App-authored PR self-approval | 未実施 | — | API拒否とself-approval理由を記録 |
+| App review on human-authored PR | 未実施 | — | `state` / `commit_id`、merge box eligibilityを分けて記録 |
+| Human required approval and CI on exact head | 未実施 | — | UI上の状態を個別に記録 |
+| App merge after all requirements pass | 未実施 | — | Ruleset Bによる拒否かを分類 |
+| Human merge after approval on same PR/head | 未実施 | — | App拒否直後の同一PR/head |
+| Human merge while Rule A is unsatisfied | 未実施 | — | 別PRでAの迂回がないことを確認 |
 
 検証後、作成したIssue/Draft PRを閉じ、`ordior-guard-*` のテストbranchを削除し、Rulesetを削除する。削除完了も結果に記録する。
 
@@ -211,7 +229,21 @@ GO111MODULE=off go run . \
 
 GitHubはinstallation tokenの権限から `Contents: write` を削って `Pull requests: write` だけにすることで、merge APIを拒否できる。しかし、そのtokenではIssue #6と同じGit HTTPS pushによるPR branch作成ができない。token権限の短縮は、App秘密鍵を保持する主体がより強いtokenをmintできる場合の強制境界にはならない。
 
-したがって、Appの同じ認証主体にbranch pushとPR mergeを委ねたまま、GitHub settingsだけで「人間のみが最終merge」を保証することはできない。人間だけの最終判断をセキュリティ境界にするには、merge能力のある秘密鍵/tokenをAppから隔離し、人間操作または人間専用の外部brokerに限定する必要がある。検証AppにContents権限を追加するなどの変更は本Issueでは行わない。
+したがって、同じApp秘密鍵を保持するプロセスからmerge-capable tokenのmintを制限することはできない。複数Rulesetの候補はApp actorをPR-only updatesから除外する設定が実環境で意図どおり作用するかを検証するもので、App秘密鍵保持主体に対する一般的な人間専用認可境界を保証するものではない。
+
+代替案は、merge-capable token/秘密鍵をagentに渡さずbrokerだけが保持し、broker APIを許可branchへのpushに限定すること。人間専用のmerge資格情報はbrokerからもagentからも分離し、人間が最終mergeする。agentに直接Contents:write tokenを渡したままでは、この境界は成立しない。今回brokerは実装しない。
+
+### 操作別token権限
+
+| 用途 | Contents | Issues | Pull requests | 備考 |
+| --- | --- | --- | --- | --- |
+| 設計・Issue記録 | read | write | read | Issueを作成/更新する場合 |
+| Issue #6のwrite実装 | write | write | write | branch push、Issue、Draft PR |
+| review probe | read | — | write | review APIのみ。Appのinstallation設定自体は変更しない |
+| protected-push probe | write | — | — | Git HTTPS pushのみ。token発行時はrepositoryを1つに絞る |
+| merge probe | write | — | read | merge APIにContents:writeが必要。human confirmation必須 |
+
+GitHub App設定の権限一覧はtoken発行時に要求できる権限の上限になる。tokenを操作別に狭めても、App秘密鍵を持つプロセスに対する権限境界とはならない。
 
 ## 公式資料
 

@@ -32,7 +32,9 @@ type options struct {
 	mode            string
 	reviewEvent     string
 	expectedHead    string
+	confirmReview   bool
 	confirmMerge    bool
+	confirmRules    bool
 	confirmPush     bool
 	outsideRepo     string
 	requestTimeout  time.Duration
@@ -72,8 +74,10 @@ func run() (runErr error) {
 	flag.BoolVar(&opts.confirmPush, "confirm-protected-push", false, "confirm that direct push targets only an ordior-guard-* test branch")
 	flag.Int64Var(&opts.pullRequest, "pull-request", 0, "pull request number (review or merge mode)")
 	flag.StringVar(&opts.reviewEvent, "review-event", "APPROVE", "review event: APPROVE, COMMENT, or REQUEST_CHANGES")
-	flag.StringVar(&opts.expectedHead, "expected-head-sha", "", "expected pull request head SHA (merge mode)")
-	flag.BoolVar(&opts.confirmMerge, "confirm-merge", false, "confirm that merge mode targets a disposable verification pull request")
+	flag.StringVar(&opts.expectedHead, "expected-head-sha", "", "expected pull request head SHA (review or merge mode)")
+	flag.BoolVar(&opts.confirmReview, "confirm-review", false, "confirm that review mode targets a disposable verification pull request")
+	flag.BoolVar(&opts.confirmMerge, "confirm-merge", false, "confirm that merge mode may merge a disposable verification pull request")
+	flag.BoolVar(&opts.confirmRules, "confirm-rules-satisfied", false, "confirm that GitHub shows all review and check requirements satisfied for this exact head")
 	flag.StringVar(&opts.outsideRepo, "outside-repository", "", "private repository not installed for this app (scope mode)")
 	flag.DurationVar(&opts.requestTimeout, "request-timeout", 20*time.Second, "GitHub API request timeout")
 	flag.Parse()
@@ -130,9 +134,9 @@ func run() (runErr error) {
 	case "scope":
 		return verifyRepositoryScope(opts.repository, opts.outsideRepo, token.Token, opts.requestTimeout)
 	case "review":
-		return verifyPullRequestReview(opts.repository, opts.pullRequest, opts.reviewEvent, token.Token, opts.requestTimeout)
+		return verifyPullRequestReview(opts.repository, opts.pullRequest, opts.reviewEvent, opts.expectedHead, opts.confirmReview, token.Token, opts.requestTimeout)
 	case "merge":
-		return verifyPullRequestMerge(opts.repository, opts.pullRequest, opts.expectedHead, token.Token, opts.requestTimeout)
+		return verifyPullRequestMerge(opts.repository, opts.pullRequest, opts.expectedHead, opts.confirmMerge, opts.confirmRules, token.Token, opts.requestTimeout)
 	case "protected-push":
 		return verifyProtectedBranchPush(opts.repository, opts.protectedBranch, token.Token)
 	default:
@@ -155,26 +159,26 @@ func validateOptions(opts options) error {
 	}
 	switch opts.mode {
 	case "write", "readonly":
-		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush {
+		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush {
 			return errors.New("scope and pull request options cannot be used with this mode")
 		}
 	case "scope":
-		if opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush || !validRepository(opts.outsideRepo) || strings.EqualFold(opts.repository, opts.outsideRepo) {
+		if opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush || !validRepository(opts.outsideRepo) || strings.EqualFold(opts.repository, opts.outsideRepo) {
 			return errors.New("scope mode requires a different -outside-repository in owner/name form")
 		}
 	case "review":
-		if opts.outsideRepo != "" || opts.expectedHead != "" || opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush || opts.pullRequest <= 0 {
-			return errors.New("review mode requires -pull-request and does not accept merge or scope options")
+		if opts.outsideRepo != "" || !validHeadSHA(opts.expectedHead) || !opts.confirmReview || opts.confirmMerge || opts.confirmRules || opts.protectedBranch != "" || opts.confirmPush || opts.pullRequest <= 0 {
+			return errors.New("review mode requires -pull-request, -expected-head-sha, and -confirm-review")
 		}
 		if opts.reviewEvent != "APPROVE" && opts.reviewEvent != "COMMENT" && opts.reviewEvent != "REQUEST_CHANGES" {
 			return errors.New("-review-event must be APPROVE, COMMENT, or REQUEST_CHANGES")
 		}
 	case "merge":
-		if opts.outsideRepo != "" || opts.pullRequest <= 0 || !validHeadSHA(opts.expectedHead) || !opts.confirmMerge || opts.protectedBranch != "" || opts.confirmPush {
-			return errors.New("merge mode requires -pull-request, -expected-head-sha, and -confirm-merge")
+		if opts.outsideRepo != "" || opts.pullRequest <= 0 || !validHeadSHA(opts.expectedHead) || !opts.confirmMerge || !opts.confirmRules || opts.confirmReview || opts.protectedBranch != "" || opts.confirmPush {
+			return errors.New("merge mode requires -pull-request, -expected-head-sha, -confirm-rules-satisfied, and -confirm-merge")
 		}
 	case "protected-push":
-		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmMerge || !opts.confirmPush || !validProtectedBranch(opts.protectedBranch) {
+		if opts.outsideRepo != "" || opts.pullRequest != 0 || opts.expectedHead != "" || opts.confirmReview || opts.confirmMerge || opts.confirmRules || !opts.confirmPush || !validProtectedBranch(opts.protectedBranch) {
 			return errors.New("protected-push mode requires -protected-branch matching ordior-guard-* and -confirm-protected-push")
 		}
 	default:
@@ -206,7 +210,7 @@ func permissionsForMode(mode string) map[string]string {
 	case "merge":
 		return map[string]string{"contents": "write", "pull_requests": "read"}
 	case "protected-push":
-		return map[string]string{"contents": "write", "issues": "read", "pull_requests": "read"}
+		return map[string]string{"contents": "write"}
 	}
 	level := "read"
 	return map[string]string{"contents": level, "issues": level, "pull_requests": level}
