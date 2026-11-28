@@ -54,6 +54,27 @@ func verifyWriteAccess(repo, token string) error {
 	return nil
 }
 
+func verifyProtectedBranchPush(repo, protectedBranch, token string) error {
+	workdir, err := os.MkdirTemp("", "ordior-github-app-protected-push-")
+	if err != nil {
+		return fmt.Errorf("create temporary work directory: %w", err)
+	}
+	defer os.RemoveAll(workdir)
+	probe, err := prepareGitProbe(repo, token, workdir, "ordior-protected-push-probe", "chore: verify protected branch push denial")
+	if err != nil {
+		return err
+	}
+	denied, err := expectGitDenied(probe.environment, probe.directory, "push", "origin", "HEAD:refs/heads/"+protectedBranch)
+	if err != nil {
+		return err
+	}
+	if !denied {
+		return fmt.Errorf("GitHub accepted a direct push to protected test branch %s", protectedBranch)
+	}
+	fmt.Fprintf(os.Stderr, "protected-push: direct push rejected for branch=%s\n", protectedBranch)
+	return nil
+}
+
 func verifyReadOnlyAccess(repo, token string) error {
 	workdir, err := os.MkdirTemp("", "ordior-github-app-readonly-")
 	if err != nil {
@@ -207,7 +228,10 @@ func runGHWriteDenied(env []string, dir string, args ...string) (bool, []byte, e
 func isGitHubPushDenial(output []byte) bool {
 	text := strings.ToLower(string(output))
 	return strings.Contains(text, "write access to repository not granted") ||
-		strings.Contains(text, "permission to ") && strings.Contains(text, " denied to ") && strings.Contains(text, "x-access-token")
+		strings.Contains(text, "permission to ") && strings.Contains(text, " denied to ") && strings.Contains(text, "x-access-token") ||
+		strings.Contains(text, "protected branch update failed") ||
+		strings.Contains(text, "repository rule violations found") ||
+		strings.Contains(text, "changes must be made through a pull request")
 }
 
 func isGitHubIssueDenial(output []byte) bool {

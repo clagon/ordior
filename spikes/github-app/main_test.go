@@ -76,6 +76,69 @@ func TestPermissionsForModeNarrowsWriteToRead(t *testing.T) {
 	if got := permissionsForMode("scope"); !equalPermissions(got, wantRead) {
 		t.Fatalf("scope permissions = %v, want %v", got, wantRead)
 	}
+	if got := permissionsForMode("review"); !equalPermissions(got, map[string]string{"contents": "read", "pull_requests": "write"}) {
+		t.Fatalf("review permissions = %v", got)
+	}
+	if got := permissionsForMode("merge"); !equalPermissions(got, map[string]string{"contents": "write", "pull_requests": "read"}) {
+		t.Fatalf("merge permissions = %v", got)
+	}
+	if got := permissionsForMode("protected-push"); !equalPermissions(got, map[string]string{"contents": "write", "issues": "read", "pull_requests": "read"}) {
+		t.Fatalf("protected-push permissions = %v", got)
+	}
+}
+
+func TestPullRequestReviewUsesWritePermissionAndHidesResponse(t *testing.T) {
+	var gotReview pullRequestReview
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/owner/test-repo/pulls/12/reviews" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer dummy-token" {
+			t.Errorf("authorization header = %q", r.Header.Get("Authorization"))
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotReview); err != nil {
+			t.Errorf("decode review: %v", err)
+		}
+		return jsonResponse(r, http.StatusOK, `{"id":1}`), nil
+	})}
+	if err := verifyPullRequestReviewWithClient("owner/test-repo", 12, "APPROVE", "dummy-token", client); err != nil {
+		t.Fatal(err)
+	}
+	if gotReview.Event != "APPROVE" || gotReview.Body == "" {
+		t.Fatalf("review payload = %#v", gotReview)
+	}
+
+	denied := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(r, http.StatusUnprocessableEntity, `{"message":"dummy-sensitive-token"}`), nil
+	})}
+	err := verifyPullRequestReviewWithClient("owner/test-repo", 12, "APPROVE", "dummy-token", denied)
+	if err == nil || strings.Contains(err.Error(), "dummy-sensitive-token") {
+		t.Fatalf("review denial = %v, want sanitized HTTP failure", err)
+	}
+}
+
+func TestPullRequestMergeRequiresExpectedHeadSHAAndContentsWrite(t *testing.T) {
+	var gotMerge pullRequestMerge
+	client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPut || r.URL.Path != "/repos/owner/test-repo/pulls/13/merge" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer dummy-token" {
+			t.Errorf("authorization header = %q", r.Header.Get("Authorization"))
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotMerge); err != nil {
+			t.Errorf("decode merge: %v", err)
+		}
+		return jsonResponse(r, http.StatusMethodNotAllowed, `{"message":"dummy-sensitive-token"}`), nil
+	})}
+	wantHead := strings.Repeat("a", 40)
+	err := verifyPullRequestMergeWithClient("owner/test-repo", 13, wantHead, "dummy-token", client)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 405") || strings.Contains(err.Error(), "dummy-sensitive-token") {
+		t.Fatalf("merge rejection = %v, want sanitized HTTP 405", err)
+	}
+	if gotMerge.SHA != wantHead {
+		t.Fatalf("merge SHA = %q, want the expected head", gotMerge.SHA)
+	}
 }
 
 func TestVerifyTokenRejectsExpiredInstallationToken(t *testing.T) {
@@ -395,6 +458,37 @@ func TestValidateOptionsRequiresScopeTarget(t *testing.T) {
 	}
 }
 
+func TestValidateOptionsRequiresGuardedProbeTargets(t *testing.T) {
+	valid := options{appID: 1, installationID: 2, repository: "owner/test-repo", privateKeyPath: "key.pem", mode: "review", pullRequest: 12, reviewEvent: "APPROVE", requestTimeout: time.Second}
+	if err := validateOptions(valid); err != nil {
+		t.Fatalf("valid review options: %v", err)
+	}
+	valid.mode = "merge"
+	valid.expectedHead = strings.Repeat("a", 40)
+	valid.confirmMerge = true
+	if err := validateOptions(valid); err != nil {
+		t.Fatalf("valid merge options: %v", err)
+	}
+	valid.confirmMerge = false
+	if err := validateOptions(valid); err == nil {
+		t.Fatal("accepted merge mode without explicit confirmation")
+	}
+	valid.confirmMerge = true
+	valid.expectedHead = "not-a-full-sha"
+	if err := validateOptions(valid); err == nil {
+		t.Fatal("accepted merge mode without a full head SHA")
+	}
+
+	valid = options{appID: 1, installationID: 2, repository: "owner/test-repo", privateKeyPath: "key.pem", mode: "protected-push", protectedBranch: "ordior-guard-test", confirmPush: true, requestTimeout: time.Second}
+	if err := validateOptions(valid); err != nil {
+		t.Fatalf("valid protected-push options: %v", err)
+	}
+	valid.protectedBranch = "main"
+	if err := validateOptions(valid); err == nil {
+		t.Fatal("accepted a protected-push target outside the disposable branch prefix")
+	}
+}
+
 func TestOutOfScopeAccessRequiresAuthorizationFailure(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -417,6 +511,9 @@ func TestOutOfScopeAccessRequiresAuthorizationFailure(t *testing.T) {
 func TestWriteDenialRequiresGitHubSpecificResponse(t *testing.T) {
 	if !isGitHubPushDenial([]byte("remote: Permission to owner/repo.git denied to x-access-token.")) {
 		t.Fatal("failed to recognize a GitHub push rejection")
+	}
+	if !isGitHubPushDenial([]byte("remote: error: GH013: Repository rule violations found. Changes must be made through a pull request.")) {
+		t.Fatal("failed to recognize a GitHub protected branch rejection")
 	}
 	for _, output := range []string{
 		"could not resolve host: api.github.com",
