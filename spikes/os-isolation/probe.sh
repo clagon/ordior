@@ -348,6 +348,7 @@ cat >"$root/endpoint.py" <<'PY'
 import os, socket, sys, time
 identity = open('/proc/self/stat').read().split(') ', 1)[1].split()[19]
 with open(sys.argv[2], 'w') as f: f.write(f'{os.getpid()} {identity}\n')
+deadline = time.monotonic() + 6
 try:
     server = socket.socket()
     server.bind(('127.0.0.1', 0))
@@ -356,7 +357,6 @@ try:
 except OSError as e:
     with open(sys.argv[1] + '.error', 'w') as f: f.write(f'{type(e).__name__} errno={e.errno}')
     raise SystemExit(1)
-deadline = time.monotonic() + 6
 try:
     for _ in range(3):
         remaining = deadline - time.monotonic()
