@@ -83,3 +83,75 @@ codex sandbox \
 今回の環境では、専用UID・systemd cgroup・限定bubblewrap viewを組み合わせた認証不要のファイル、Go、local Git、gh versionの操作、限定systemd process collection、認証不要のCLI初期化、IPv4 loopback上の専用UID拒否ruleを観測した。Codexの内側sandbox debug commandと合成socket公開も、それぞれ報告された範囲で動作した。
 
 これらはWSL2での合成試験であり、正式な採用判断には足りない。外部通信と必要な開発操作の共存、IPv6/DNS/private/LAN/Tailscaleへの制限、実認証、Claude Hook、親/backend異常時の回収、起動権限委譲、ARM64、完全撤去は残る。候補の構成・管理者準備・撤去時の影響は [COMPOSITION.md](COMPOSITION.md) を参照する。次工程で確認し、採用を決めるまでIssue #7は未完了とする。
+
+## PR #19以降の追加実測（2026-11-28）
+
+以下はIssue #7に共有された、同じ検証専用WSL2 Ubuntuでの人間による追加観測報告を整理したもの。前節までの記録を実装者やレビュアーが再実行した結果ではない。環境とtoolの詳細は前節を参照し、今回の再計測はしていない。生ログは共有されていないため、ここでは報告にある構成要約・結果・終了状態だけを記録する。合成endpointでの成功を実ネットワークの安全性保証へ広げない。
+
+3種類の通信試験はいずれもrootの一時system service内で、`PrivateNetwork=yes`、`KillMode=control-group`、`TimeoutStopSec=5`、`RuntimeMaxSec=90`（初回）または120秒を使った。ルール適用前に試験serviceのnetnsが共有側と異なり、interfaceがloのみであることを確認し、実ネットワークへのroute追加はしていない。合成endpointはmarkerまたは固定応答を返す。ルール適用前のroot・専用UID・専用UID+bubblewrapの陽性対照、適用後の専用UID直接・bubblewrapの試験とroot事後対照を取り、試験用table削除後にbubblewrap経由で再接続した。共有側firewallは変更していない。
+
+### IPv4・IPv6 TCPの許可拒否対照
+
+`127.0.0.1` と `::1` に、それぞれ許可用・拒否用listenerを用意した。`output` base chainはpriority 0、policy acceptとし、専用UID、宛先、拒否portの組合せに対してTCP reset付きrejectを加えた。
+
+- 適用前は全対照が成功。適用後は専用UID直接とbubblewrapの両方で、IPv4・IPv6それぞれ許可1件と拒否1件を観測し、拒否側は`ECONNREFUSED`。root事後対照はすべて成功した。
+- 各拒否counterは2 packets。table削除後はbubblewrap経由の全対照が再び成功し、unitはexit 0。
+- 対象は独立netns内のloopback TCP listenerと指定portだけ。外部route、実LAN、実Tailscale、実Internetの通信結果ではない。
+
+### DNS例外の個別対照
+
+外部へ転送しない固定応答の合成`probe.invalid` resolverを使った。指定先は`127.0.0.53:53`と`[::1]:53`。専用UIDのIPv4/IPv6 UDP・TCPを先に許可し、その後に同UIDのloopback TCP reject（TCP reset）を置き、その他のloopbackは`icmpx type port-unreachable`で拒否する構成だった。指定外の`127.0.0.54:53`と、指定IPv4/IPv6宛のport 5300を拒否対象にした。
+
+- 適用前に全宛先のUDP/TCP応答が一致することを確認。初回は指定外IPv4 UDPで`EPERM`となったが、検証側が`ECONNREFUSED`だけを拒否として扱ったためexit 1になった。これはDNS例外が通過した結果ではなく、拒否判定条件が狭かった失敗。
+- ルールは変更せず、検証側でUDPに限り`EPERM`も拒否候補として扱って再試験した。適用後、指定DNS 4組は成功し、拒否6組はUDP=`EPERM`／TCP=`ECONNREFUSED`となり、専用UID直接とbubblewrapで一致した。rootの10組はすべて成功した。
+- 報告されたaccept counterはfamilyごとにUDP 2、TCP 10。reject counterはUDPがfamily合算6 packets、TCPがfamily合算6 packets。試験table削除後はbubblewrapの10組がすべて成功し、unitはexit 0。
+- 指定外IPv6 DNS別アドレス、OSの実resolver、外部DNS、DNS漏えい防止は未試験。これは合成resolverへの個別例外試験であり、宛先アドレス制限と一体化したpolicyではない。
+
+### 宛先アドレス制限の個別対照
+
+同じ種類の独立netnsのloに合成宛先を追加し、IPv4は`/32`、IPv6は`/128 nodad`で設定した。IPv4/IPv6 wildcard TCP listenerは同じportを使い、IPv6はV6ONLY、link-local接続はlo scopeを指定した。許可先は文書用アドレス`192.0.2.10`と`2001:db8::10`。UID限定の宛先集合とTCP protocolでreset付きrejectを構成し、`nft -c`後に適用した。
+
+- 報告上の拒否対象は、IPv4 loopback、RFC1918の3範囲、`100.64/10`、`169.254/16`、合成host `192.0.2.20`（IPv4計7件）、IPv6 loopback `::1`、`fc00::/7`内のULA例とTailscale相当例、link-local、合成host `2001:db8::20`（IPv6計5件）。許可2件を合わせ、計14宛先として集計されている。アドレスは合成試験内で使った分類・例であり、実ネットワークへの試験ではない。
+- 適用前はroot・専用UID・bubblewrapで14件すべて成功。適用後は専用UID直接とbubblewrapで許可2件・拒否12件（`ECONNREFUSED`）、rootでは全件成功した。拒否counterはIPv4 14、IPv6 10 packets。table削除後はbubblewrapの全14件が成功し、unitはexit 0。
+- これは合成lo上のTCP宛先set試験。DNS例外との統合、実インターフェース・routing、実ホストアドレスの動的管理、IPv4-mapped IPv6、multicast、TCP以外、forward/proxy通信、既存chainとの相互作用は未確認。一般Internet宛を許可してもデータ流出防止やdomain allowlistにはならない。
+
+DNS例外と宛先集合はそれぞれ独立した試験であり、同一rulesetに統合済みの運用policyとして記録しない。実resolverや外部通信、実LAN/Tailscale接続を確認したものでもない。
+
+### Agent main異常終了時の回収
+
+人間の報告では、専用UID/GIDのtransient system serviceに`Type=exec`、`ExitType=main`、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateNetwork=yes`、`KillMode=control-group`、`SendSIGKILL=yes`、`Restart=no`、`RuntimeMaxSec=30`、`TimeoutStopSec=5`を設定した。Python workerはSIGTERMを無視してforkし、子が`setsid`後にさらにforkする。pipeで孫のreadyを確認し、3プロセスが同じcgroupに属した後、mainが`os._exit(23)`した。
+
+- systemd-runはexit 23、`Result=exit-code`、`ExecMainStatus=23`、`ActiveState=failed`を報告。cgroup pathは消失し、journalにはstop時のSIGTERM timeout後、残存2プロセスにSIGKILLを送った記録があった。明示的なstopなしに約5秒で回収された。
+- bubblewrapと実ハーネスは使っていない。失敗unitの`reset-failed`結果は共有されていない。
+
+### 模擬BackendのSIGKILL時の回収
+
+非root管理者ユーザー配下の無害なsleep backend unitと、別専用UIDのagent unitを使った。agentは`BindsTo=backend.service`と`After=backend.service`で依存し、`ExitType=main`、`KillMode=control-group`、`SendSIGKILL=yes`、`Restart=no`。両unitに`RuntimeMaxSec=90`、`TimeoutStopSec=5`を設定した。agent側はSIGTERMを無視する3プロセス（fork、setsid、fork）構成。
+
+- 両unitのactive状態と依存設定を確認後、固有名のbackend unitのmainだけを`SIGKILL`で終了した。明示的なagent stopより前にagent cgroupの消失を確認。backendは`Result=signal`／`ExecMainStatus=9`／failed、agentはtimeout／failedとなり、journalに停止開始、5秒timeout、3プロセスへのSIGKILL、停止の順が記録され、報告全体は`ALL CHECKS PASSED`。
+- 終了時に試験unitのみを停止するtrapを使った。実backend再起動や自動再起動競合、DB復旧、実ハーネス、cgroup移動、systemd自体の障害、失敗unitの完全撤去は未試験・未確認。backend停止時にagentも止める案の観測であり、採用決定ではない。
+
+### 固定systemd unitへの限定sudoers委譲
+
+検証専用環境で、backend用の別非ログインsystem user/group、root所有の固定unit（`/run/systemd/system`、0644、sleep 90、実行ユーザーはagent専用UID/GID、`NoNewPrivileges`、`ProtectSystem=strict`、`ProtectHome`、`PrivateNetwork`、`KillMode=control-group`、有限の実行・停止時間、`Restart=no`）、root:root 0440の一時sudoersを作った。既存の同名user/group/file/unitがないことを事前確認した。
+
+- sudoersは`NOPASSWD:NOSETENV`で、完全一致する`/usr/bin/systemctl start <固定unit>`と`stop <固定unit>`の2コマンドに限定。`visudo -cf`と`visudo -c`は成功し、`sudo -n -l`の許可リストに2件のみ表示された。
+- 模擬backend UIDから固定unitのstartを実行して成功し、MainPIDのUIDがagent専用UIDと一致した。`sudo -n /usr/bin/true`はpassword requiredで非zero。固定unit以外のstart、unit edit、daemon-reload、systemd-runの`sudo -n -l`照会は非zeroだったが、これら4コマンドを実行して拒否させた試験ではない。agent UIDから固定unit startの権限照会もpassword requiredで非zero。backendが固定unitをstopし、inactiveになった。
+- したがって、確認されたのは2コマンドの権限照会、固定unit start/stopの実行、`true`の実行失敗。禁止候補の実コマンド実行拒否や、sudo以外を含む権限昇格防止全般を実証したとは扱わない。
+
+### 撤去確認
+
+人間の報告にあるcleanupは、専用sudoersの削除、固定unitの停止、unit fileと一時sudoers fileの削除、daemon-reload、backend user削除。後続確認で`getent passwd/group`に該当出力がなく、sudoersとunit fileが存在せず、unitが`LoadState=not-found`／`ActiveState=inactive`、残存sudoersの`visudo -c`が成功した。
+
+これは報告された対象の撤去確認である。mktempの一時file全件、全体差分、失敗unitなどすべての残留物を独立監査したものではない。検証用WSLと基本fixtureは保持された。
+
+### 候補構成と残余リスク
+
+追加報告を踏まえた検討候補は、backendとは別の非特権専用UID、限定mountのbubblewrap、systemd service/cgroupによる寿命管理、専用UIDに限る通信制限、固定unitのstart/stopだけを許すsudoers委譲。Agent mainと模擬Backend異常終了の回収も、記載したsystemd条件下で候補を支える観測となった。これは実運用構成の採用決定ではない。
+
+- IPv4/IPv6、DNS例外、宛先集合は独立した合成loopback試験。これらを合わせたpolicy、実運用ネットワークでの安全性、必要な外部通信と認証・更新の成立は未確認。
+- 追加試験では、固定ExecStart unitに対するstart/stopだけのsudoers設定、模擬backend UIDからの固定unit start/stopを確認した。任意の`systemd-run`や包括的polkit権限は候補に含めない。実backend UIDでの互換性、sudo以外の権限経路、root所有unit/launcherと動的実行情報の安全な受け渡し、書換可能なunit/実行ファイルの排除、同時実行・再起動競合、BindsTo統合は未確認。Backendの`NoNewPrivileges`とsudoの互換性も未確認。
+- 失敗unitのreset・完全撤去、実backend・実ハーネスとの併用、Claude Hook/内側sandbox、認証済みCodex/Claude/git/gh、ARM64、実LAN/Tailscale/Internet、既存chainとの相互作用はこの追補では実証されていない。
+- 合成対照は境界条件を調べた技術検証であり、データ流出防止、一般的なエージェントsandbox安全性、ホスト全体や本番運用の安全性を保証しない。実測から採用を判断するのは人間であり、Issue #7はOpenのままとする。
+
+この追補の作成・レビューでは、報告されたコマンドの再実行、sudo、認証、実API、ホスト設定変更、検証環境への変更を行っていない。確認したのは文書差分と静的整合性だけである。
