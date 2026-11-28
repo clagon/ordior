@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -24,8 +26,14 @@ type streamMessage struct {
 	IsError           bool              `json:"is_error"`
 	Result            string            `json:"result"`
 	Error             string            `json:"error"`
-	ErrorCode         *int              `json:"error_status"`
+	ErrorStatus       json.RawMessage   `json:"error_status"`
 	PermissionDenials []json.RawMessage `json:"permission_denials"`
+	Event             struct {
+		Delta struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"delta"`
+	} `json:"event"`
 }
 
 type streamLine struct {
@@ -36,9 +44,16 @@ type streamLine struct {
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "claude-code:", err)
+		if errors.Is(err, errInterrupted) {
+			os.Exit(sigintExitCode)
+		}
 		os.Exit(1)
 	}
 }
+
+var errInterrupted = errors.New("Claude Code interrupted")
+
+const sigintExitCode = 130
 
 func run() error {
 	cli := flag.String("cli", "claude", "Claude Code executable")
@@ -88,7 +103,7 @@ func run() error {
 
 	sessionID := ""
 	resultSeen := false
-	resultError := false
+	var result streamMessage
 	interrupted := false
 	killed := false
 	for {
@@ -102,7 +117,7 @@ func run() error {
 				return fmt.Errorf("interrupt Claude Code: %w", err)
 			}
 			interrupted = true
-			fmt.Println("process: SIGINT sent")
+			fmt.Fprintln(os.Stderr, "process: SIGINT sent")
 		case <-timer:
 			timer = nil
 			if *killAfter > 0 {
@@ -110,13 +125,13 @@ func run() error {
 					return fmt.Errorf("kill Claude Code: %w", err)
 				}
 				killed = true
-				fmt.Println("process: killed before result")
+				fmt.Fprintln(os.Stderr, "process: killed before result")
 			} else {
 				if err := cmd.Process.Signal(os.Interrupt); err != nil {
 					return fmt.Errorf("interrupt Claude Code: %w", err)
 				}
 				interrupted = true
-				fmt.Println("process: SIGINT sent")
+				fmt.Fprintln(os.Stderr, "process: SIGINT sent")
 			}
 		case line := <-lines:
 			if line.err != nil {
@@ -127,22 +142,13 @@ func run() error {
 				}
 				waitErr := cmd.Wait()
 				if killed {
-					return fmt.Errorf("Claude Code exited before result (session=%t)", sessionID != "")
+					state, finishErr := finishRun(interrupted, killed, resultSeen, result, waitErr)
+					fmt.Fprintf(os.Stderr, "terminal: %s\n", state)
+					return fmt.Errorf("%w (session=%t)", finishErr, sessionID != "")
 				}
-				if interrupted {
-					fmt.Printf("terminal: interrupted result=%t exit=%v\n", resultSeen, waitErr)
-					return nil
-				}
-				if resultError {
-					return errors.New("Claude Code returned an error result")
-				}
-				if waitErr != nil {
-					return fmt.Errorf("Claude Code exited without success: %w", waitErr)
-				}
-				if !resultSeen {
-					return errors.New("Claude Code exited without a result event")
-				}
-				return nil
+				state, finishErr := finishRun(interrupted, killed, resultSeen, result, waitErr)
+				fmt.Fprintf(os.Stderr, "terminal: %s\n", state)
+				return finishErr
 			}
 			if line.message.SessionID != "" && *resumeID != "" && line.message.SessionID != *resumeID {
 				_ = cmd.Process.Kill()
@@ -151,7 +157,7 @@ func run() error {
 			}
 			if line.message.SessionID != "" && sessionID == "" {
 				sessionID = line.message.SessionID
-				fmt.Printf("session: id=%s resumed=%t\n", sessionID, *resumeID != "")
+				fmt.Fprintf(os.Stderr, "session: id=%s resumed=%t\n", sessionID, *resumeID != "")
 				if *interruptAfter > 0 || *killAfter > 0 {
 					delay := *interruptAfter
 					if *killAfter > 0 {
@@ -161,20 +167,95 @@ func run() error {
 					timer = trigger.C
 				}
 			}
-			fmt.Printf("event: type=%s subtype=%s\n", line.message.Type, line.message.Subtype)
+			fmt.Fprintf(os.Stderr, "event: type=%s subtype=%s\n", line.message.Type, line.message.Subtype)
 			if line.message.Subtype == "api_retry" {
-				fmt.Printf("api_retry: category=%s status=%v\n", line.message.Error, line.message.ErrorCode)
+				fmt.Fprintf(os.Stderr, "api_retry: category=%s status=%s\n", retryCategory(line.message.Error), retryStatus(line.message.ErrorStatus))
+			}
+			if line.message.Type == "stream_event" && line.message.Event.Delta.Type == "text_delta" {
+				if err := writeTextDelta(os.Stdout, line.message.Event.Delta.Text); err != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+					return fmt.Errorf("write Claude Code text delta: %w", err)
+				}
 			}
 			if line.message.Type == "result" {
 				resultSeen = true
-				resultError = line.message.IsError
-				fmt.Printf("result: error=%t denials=%d detail=%s\n", resultError, len(line.message.PermissionDenials), line.message.Error)
-				if line.message.Result != "" {
-					fmt.Printf("text: %s\n", strings.TrimSpace(line.message.Result))
-				}
+				result = line.message
+				fmt.Fprintf(os.Stderr, "result: subtype=%s error=%t denials=%d\n", result.Subtype, result.IsError, len(result.PermissionDenials))
 			}
 		}
 	}
+}
+
+func finishRun(interrupted, killed, resultSeen bool, result streamMessage, waitErr error) (string, error) {
+	if killed {
+		return "failed", errors.New("Claude Code was killed before completion")
+	}
+	if interrupted {
+		if resultSeen {
+			if result.Subtype == "interrupted" && !result.IsError && (waitErr == nil || isExitCode(waitErr, sigintExitCode)) {
+				return "interrupted", errInterrupted
+			}
+			if result.Subtype != "success" || result.IsError {
+				return "failed", fmt.Errorf("Claude Code returned a non-success result after SIGINT (subtype=%s)", result.Subtype)
+			}
+			if waitErr != nil {
+				return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
+			}
+			return "completed", nil
+		}
+		if waitErr == nil || isExitCode(waitErr, sigintExitCode) {
+			return "interrupted", errInterrupted
+		}
+		return "failed", fmt.Errorf("Claude Code failed after SIGINT: %w", waitErr)
+	}
+	if !resultSeen {
+		return "failed", errors.New("Claude Code exited without a result event")
+	}
+	if result.Subtype != "success" || result.IsError {
+		return "failed", fmt.Errorf("Claude Code returned a non-success result (subtype=%s)", result.Subtype)
+	}
+	if waitErr != nil {
+		return "failed", fmt.Errorf("Claude Code returned success with a failing process exit: %w", waitErr)
+	}
+	return "completed", nil
+}
+
+func isExitCode(err error, code int) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+}
+
+func retryCategory(category string) string {
+	if category == "" {
+		return "missing"
+	}
+	switch category {
+	case "authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown":
+		return category
+	default:
+		return "unknown"
+	}
+}
+
+func retryStatus(status json.RawMessage) string {
+	if len(status) == 0 {
+		return "missing"
+	}
+	status = bytes.TrimSpace(status)
+	if bytes.Equal(status, []byte("null")) {
+		return "null"
+	}
+	var code int
+	if err := json.Unmarshal(status, &code); err != nil {
+		return "invalid"
+	}
+	return strconv.Itoa(code)
+}
+
+func writeTextDelta(output io.Writer, text string) error {
+	_, err := io.WriteString(output, text)
+	return err
 }
 
 func readStream(ctx context.Context, stdout io.Reader, lines chan<- streamLine) {
