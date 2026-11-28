@@ -212,8 +212,9 @@ import os, signal, subprocess, sys, time
 pidfile = sys.argv[1]
 if len(sys.argv) > 2 and sys.argv[2] == 'worker':
     def stop_worker(signum, frame):
-        try: os.killpg(os.getpgrp(), signal.SIGKILL)
-        except ProcessLookupError: pass
+        if os.getpgrp() == os.getpid():
+            try: os.killpg(os.getpgrp(), signal.SIGKILL)
+            except ProcessLookupError: pass
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGINT, stop_worker)
     signal.signal(signal.SIGTERM, stop_worker)
@@ -325,6 +326,13 @@ if systemctl --user show -p ControlGroup >/dev/null 2>&1; then
     if ! kill -0 "$scope_launcher_pid" 2>/dev/null; then break; fi
     sleep .02
   done
+  if [[ -s "$scope_pids" && -s "$scope_pids.grandchild" ]]; then
+    scope_worker=$(awk '{print $1}' "$scope_pids")
+    kill -TERM "$scope_worker"
+    sleep .05
+    kill -0 "$BASHPID"
+    echo 'scoped worker SIGTERM: caller stayed alive'
+  fi
   if [[ -s "$scope_pids" && -s "$scope_pids.grandchild" ]] && \
     systemctl --user kill --kill-whom=all --signal=SIGKILL "$scope_unit" >/dev/null 2>&1; then
     wait "$scope_launcher_pid" 2>/dev/null || true
