@@ -104,14 +104,14 @@ codex sandbox \
 
 - 適用前に全宛先のUDP/TCP応答が一致することを確認。初回は指定外IPv4 UDPで`EPERM`となったが、検証側が`ECONNREFUSED`だけを拒否として扱ったためexit 1になった。これはDNS例外が通過した結果ではなく、拒否判定条件が狭かった失敗。
 - ルールは変更せず、検証側でUDPに限り`EPERM`も拒否候補として扱って再試験した。適用後、指定DNS 4組は成功し、拒否6組はUDP=`EPERM`／TCP=`ECONNREFUSED`となり、専用UID直接とbubblewrapで一致した。rootの10組はすべて成功した。
-- 報告されたcounterはfamilyごとのacceptがUDP 2、TCP 10、TCP reject 6、残りのrejectが計6 packets。試験table削除後はbubblewrapの10組がすべて成功し、unitはexit 0。
+- 報告されたaccept counterはfamilyごとにUDP 2、TCP 10。reject counterはUDPがfamily合算6 packets、TCPがfamily合算6 packets。試験table削除後はbubblewrapの10組がすべて成功し、unitはexit 0。
 - 指定外IPv6 DNS別アドレス、OSの実resolver、外部DNS、DNS漏えい防止は未試験。これは合成resolverへの個別例外試験であり、宛先アドレス制限と一体化したpolicyではない。
 
 ### 宛先アドレス制限の個別対照
 
 同じ種類の独立netnsのloに合成宛先を追加し、IPv4は`/32`、IPv6は`/128 nodad`で設定した。IPv4/IPv6 wildcard TCP listenerは同じportを使い、IPv6はV6ONLY、link-local接続はlo scopeを指定した。許可先は文書用アドレス`192.0.2.10`と`2001:db8::10`。UID限定の宛先集合とTCP protocolでreset付きrejectを構成し、`nft -c`後に適用した。
 
-- 報告上の拒否対象は、IPv4 loopback、RFC1918の3範囲、`100.64/10`、`169.254/16`、合成host `192.0.2.20`（IPv4計7件）、IPv6 loopback、ULA/Tailscale相当例、link-local、合成host `2001:db8::20`（IPv6計5件）。許可2件を合わせ、計14宛先として集計されている。共有された要約ではIPv6の個別宛先と5件の内訳までは復元できない。
+- 報告上の拒否対象は、IPv4 loopback、RFC1918の3範囲、`100.64/10`、`169.254/16`、合成host `192.0.2.20`（IPv4計7件）、IPv6 loopback `::1`、`fc00::/7`内のULA例とTailscale相当例、link-local、合成host `2001:db8::20`（IPv6計5件）。許可2件を合わせ、計14宛先として集計されている。アドレスは合成試験内で使った分類・例であり、実ネットワークへの試験ではない。
 - 適用前はroot・専用UID・bubblewrapで14件すべて成功。適用後は専用UID直接とbubblewrapで許可2件・拒否12件（`ECONNREFUSED`）、rootでは全件成功した。拒否counterはIPv4 14、IPv6 10 packets。table削除後はbubblewrapの全14件が成功し、unitはexit 0。
 - これは合成lo上のTCP宛先set試験。DNS例外との統合、実インターフェース・routing、実ホストアドレスの動的管理、IPv4-mapped IPv6、multicast、TCP以外、forward/proxy通信、既存chainとの相互作用は未確認。一般Internet宛を許可してもデータ流出防止やdomain allowlistにはならない。
 
@@ -150,7 +150,7 @@ DNS例外と宛先集合はそれぞれ独立した試験であり、同一rules
 追加報告を踏まえた検討候補は、backendとは別の非特権専用UID、限定mountのbubblewrap、systemd service/cgroupによる寿命管理、専用UIDに限る通信制限、固定unitのstart/stopだけを許すsudoers委譲。Agent mainと模擬Backend異常終了の回収も、記載したsystemd条件下で候補を支える観測となった。これは実運用構成の採用決定ではない。
 
 - IPv4/IPv6、DNS例外、宛先集合は独立した合成loopback試験。これらを合わせたpolicy、実運用ネットワークでの安全性、必要な外部通信と認証・更新の成立は未確認。
-- 固定ExecStartの限定sudoersは任意の`systemd-run`や包括的polkit権限より狭い候補だが、今回の範囲外。実backend UIDでの互換性、sudo以外の権限経路、root所有unit/launcherと動的実行情報の安全な受け渡し、書換可能なunit/実行ファイルの排除、同時実行・再起動競合、BindsTo統合は残る。Backendの`NoNewPrivileges`とsudoの互換性も未確認。
+- 追加試験では、固定ExecStart unitに対するstart/stopだけのsudoers設定、模擬backend UIDからの固定unit start/stopを確認した。任意の`systemd-run`や包括的polkit権限は候補に含めない。実backend UIDでの互換性、sudo以外の権限経路、root所有unit/launcherと動的実行情報の安全な受け渡し、書換可能なunit/実行ファイルの排除、同時実行・再起動競合、BindsTo統合は未確認。Backendの`NoNewPrivileges`とsudoの互換性も未確認。
 - 失敗unitのreset・完全撤去、実backend・実ハーネスとの併用、Claude Hook/内側sandbox、認証済みCodex/Claude/git/gh、ARM64、実LAN/Tailscale/Internet、既存chainとの相互作用はこの追補では実証されていない。
 - 合成対照は境界条件を調べた技術検証であり、データ流出防止、一般的なエージェントsandbox安全性、ホスト全体や本番運用の安全性を保証しない。実測から採用を判断するのは人間であり、Issue #7はOpenのままとする。
 
