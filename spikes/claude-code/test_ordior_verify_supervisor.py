@@ -4,6 +4,7 @@ import importlib.util
 import io
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,115 @@ supervisor_path = pathlib.Path(__file__).with_name("ordior-verify-supervisor.py"
 spec = importlib.util.spec_from_file_location("ordior_verify_supervisor", supervisor_path)
 supervisor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(supervisor)
+
+
+class StartupDiagnosticClassificationTest(unittest.TestCase):
+    """Keep CLI startup error classes bounded and distinguishable."""
+
+    def test_json_status_separates_child_version_output(self):
+        output = (
+            '{"child-pid":17}\n'
+            "2.1.330 (Claude Code)\n"
+            '{"exit-code":0}\n'
+        )
+        child_output, child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
+        self.assertEqual(child_output, "2.1.330 (Claude Code)")
+        self.assertTrue(child_started)
+        self.assertEqual(exit_code, 0)
+        self.assertFalse(malformed)
+
+    def test_json_status_rejects_duplicate_or_out_of_order_records(self):
+        output = '{"exit-code":0}\n{"child-pid":17}\n'
+        _, child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
+        self.assertTrue(child_started)
+        self.assertIsNone(exit_code)
+        self.assertTrue(malformed)
+
+    def test_bubblewrap_start_failure_has_fixed_class_and_exit_code(self):
+        result = mock.Mock(returncode=126, stdout="private output", stderr="private error")
+        with mock.patch.object(supervisor, "run_in_netns", return_value=result):
+            with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                supervisor.verify_bwrap_start(pathlib.Path("/run/netns"), ["runuser", "setpriv"])
+        self.assertEqual(caught.exception.error_class, "bubblewrap_start_failure")
+        self.assertEqual(caught.exception.exit_code, 126)
+
+    def test_bubblewrap_sandbox_failure_has_fixed_class_and_exit_code(self):
+        result = mock.Mock(returncode=1, stdout="private output", stderr="private error")
+        with mock.patch.object(supervisor, "run_in_netns", return_value=result):
+            with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                supervisor.verify_bwrap_sandbox_start(pathlib.Path("/run/netns"), ["runuser", "bwrap"])
+        self.assertEqual(caught.exception.error_class, "namespace_mount_permission_failure")
+        self.assertEqual(caught.exception.exit_code, 1)
+
+    def test_cli_exec_failure_nonzero_timeout_and_version_mismatch_are_distinct(self):
+        netns = pathlib.Path("/run/netns")
+        command = (["runuser", "bwrap"], "/opt/claude/bin/claude", "2.1.330")
+        cases = (
+            (mock.Mock(returncode=126, stdout="", stderr="private"), "cli_exec_failure", 126),
+            (
+                mock.Mock(
+                    returncode=23,
+                    stdout='{"child-pid":17}\n{"exit-code":23}\n',
+                    stderr="private",
+                ),
+                "nonzero_exit",
+                23,
+            ),
+            (
+                mock.Mock(
+                    returncode=0,
+                    stdout='{"child-pid":17}\n2.1.999 (Claude Code)\n{"exit-code":0}\n',
+                    stderr="private",
+                ),
+                "version_mismatch",
+                0,
+            ),
+            (
+                mock.Mock(
+                    returncode=0,
+                    stdout='{"child-pid":17}\n2.1.330 (Claude Code)\n{"exit-code":0}\n',
+                    stderr="",
+                ),
+                None,
+                None,
+            ),
+        )
+        for result, expected_class, exit_code in cases:
+            with self.subTest(expected_class=expected_class), mock.patch.object(
+                supervisor, "run_in_netns", return_value=result
+            ):
+                if expected_class is None:
+                    supervisor.verify_cli_version(netns, *command)
+                else:
+                    with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                        supervisor.verify_cli_version(netns, *command)
+                    self.assertEqual(caught.exception.error_class, expected_class)
+                    self.assertEqual(caught.exception.exit_code, exit_code)
+
+        with mock.patch.object(
+            supervisor,
+            "run_in_netns",
+            side_effect=subprocess.TimeoutExpired("fixed command", 30),
+        ):
+            with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                supervisor.verify_cli_version(netns, *command)
+        self.assertEqual(caught.exception.error_class, "timeout")
+        self.assertIsNone(caught.exception.exit_code)
+
+    def test_phase_log_contains_only_fixed_class_and_status(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            with self.assertRaises(supervisor.DiagnosticFailure):
+                supervisor.run_reported_phase(
+                    "claude_version",
+                    lambda: (_ for _ in ()).throw(supervisor.DiagnosticFailure("nonzero_exit", 17)),
+                )
+        self.assertEqual(stdout.getvalue(), "ordior-verify: phase=claude_version status=started\n")
+        self.assertEqual(
+            stderr.getvalue(),
+            "ordior-verify: phase=claude_version status=failed error_class=nonzero_exit exit_code=17\n",
+        )
 
 
 class VersionMatchTest(unittest.TestCase):
@@ -75,7 +185,7 @@ class StartupPreflightTest(unittest.TestCase):
                             supervisor.prepare_runtime(args, root / "runtime")
 
                     self.assertIn(f"phase={label} status=started", stdout.getvalue())
-                    self.assertIn(f"phase={label} status=failed error=SetupError", stderr.getvalue())
+                    self.assertIn(f"phase={label} status=failed error_class=unknown", stderr.getvalue())
                     self.assertNotIn("private detail", stdout.getvalue() + stderr.getvalue())
                     for _, name in phases[: failed_index + 1]:
                         actions[name].assert_called_once()
@@ -124,7 +234,7 @@ class StartupPreflightTest(unittest.TestCase):
                     supervisor.run_with_cleanup(run_network_setup, cleanup, errors)
 
                 self.assertIn(f"phase={label} status=started", stdout.getvalue())
-                self.assertIn(f"phase={label} status=failed error=SetupError", stderr.getvalue())
+                self.assertIn(f"phase={label} status=failed error_class=unknown", stderr.getvalue())
                 self.assertNotIn("private detail", stdout.getvalue() + stderr.getvalue())
                 self.assertEqual(len(errors), 1)
                 self.assertIsInstance(errors[0], supervisor.SetupError)
@@ -148,7 +258,7 @@ class StartupPreflightTest(unittest.TestCase):
         self.assertEqual(output.getvalue(), "ordior-verify: phase=fixed_phase status=started\n")
         self.assertEqual(
             errors.getvalue(),
-            "ordior-verify: phase=fixed_phase status=failed error=SetupError\n",
+            "ordior-verify: phase=fixed_phase status=failed error_class=unknown\n",
         )
         self.assertNotIn("private diagnostic detail", output.getvalue() + errors.getvalue())
 
@@ -162,7 +272,7 @@ class StartupPreflightTest(unittest.TestCase):
             "ordior-verify: phase=fixed_success status=passed\n",
         )
 
-    def test_record_failure_reports_fixed_phase_without_exception_details(self):
+    def test_record_failure_reports_fixed_class_without_exception_details(self):
         output = io.StringIO()
         failures = []
         with redirect_stderr(output):
@@ -171,7 +281,7 @@ class StartupPreflightTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertEqual(
             output.getvalue(),
-            "ordior-verify: phase=fixed_cleanup status=failed error=OSError\n",
+            "ordior-verify: phase=fixed_cleanup status=failed error_class=unknown\n",
         )
         self.assertNotIn("private path detail", output.getvalue())
 
@@ -197,8 +307,50 @@ class StartupPreflightTest(unittest.TestCase):
                 supervisor.run_human_tests(args, pathlib.Path("/run/fixed-test"), pathlib.Path("/run/fixed-netns"))
 
         self.assertIn("phase=bubblewrap_preflight status=started", output.getvalue())
-        self.assertIn("phase=bubblewrap_preflight status=failed error=SetupError", errors.getvalue())
+        self.assertIn("phase=bubblewrap_preflight status=failed error_class=unknown", errors.getvalue())
         self.assertNotIn("private preflight detail", output.getvalue() + errors.getvalue())
+        self.assertFalse(args.login_started)
+
+    def test_cli_version_failure_stops_before_node_and_oauth(self):
+        args = mock.Mock(
+            claude_bin="/fixed/claude",
+            node_root="/fixed/node",
+            agent_user="agent",
+            login_started=False,
+        )
+        output = io.StringIO()
+        errors = io.StringIO()
+        with (
+            mock.patch.object(supervisor, "bwrap_prefix", return_value=["/usr/bin/bwrap", "--"]),
+            mock.patch.object(supervisor, "verify_bwrap_start") as bwrap_start,
+            mock.patch.object(supervisor, "verify_bwrap_sandbox_start") as sandbox_start,
+            mock.patch.object(
+                supervisor,
+                "verify_cli_version",
+                side_effect=supervisor.DiagnosticFailure("cli_exec_failure", 126),
+            ) as cli_version,
+            mock.patch.object(supervisor, "run_in_netns") as netns_command,
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            with self.assertRaises(supervisor.DiagnosticFailure):
+                supervisor.run_human_tests(
+                    args, pathlib.Path("/run/fixed-test"), pathlib.Path("/run/fixed-netns")
+                )
+
+        bwrap_start.assert_called_once()
+        sandbox_start.assert_called_once()
+        cli_version.assert_called_once_with(
+            pathlib.Path("/run/fixed-netns"),
+            ["/usr/sbin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
+             "/usr/bin/bwrap", "--json-status-fd", "1", "--"],
+            "/fixed/claude",
+            supervisor.EXPECTED["claude"],
+        )
+        netns_command.assert_not_called()
+        self.assertIn("phase=claude_version status=failed error_class=cli_exec_failure exit_code=126", errors.getvalue())
+        self.assertNotIn("phase=node_version", output.getvalue())
+        self.assertNotIn("phase=oauth_login", output.getvalue())
         self.assertFalse(args.login_started)
 
     def test_empty_agent_process_list_accepts_ps_status_one(self):

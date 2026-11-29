@@ -42,6 +42,25 @@ class SetupError(RuntimeError):
     """An isolation precondition or cleanup operation failed."""
 
 
+class DiagnosticFailure(SetupError):
+    """A startup diagnostic failure with only a fixed class and optional status."""
+
+    CLASSES = {
+        "bubblewrap_start_failure",
+        "namespace_mount_permission_failure",
+        "cli_exec_failure",
+        "nonzero_exit",
+        "timeout",
+        "version_mismatch",
+        "unknown",
+    }
+
+    def __init__(self, error_class, exit_code=None):
+        self.error_class = error_class if error_class in self.CLASSES else "unknown"
+        self.exit_code = exit_code if isinstance(exit_code, int) and 0 <= exit_code <= 255 else None
+        super().__init__(self.error_class)
+
+
 class NetworkNamespaceState:
     """Track only the namespace handle and firewall created by this run."""
 
@@ -204,29 +223,35 @@ def ensure_agent_can_read_execute(paths, agent):
 
 
 def run_reported_phase(name, action):
-    """Report a fixed phase label and exception type without command details."""
+    """Report a fixed phase label and error class without command details."""
     print(f"ordior-verify: phase={name} status=started", flush=True)
     try:
         result = action()
     except Exception as exc:
-        print(
-            f"ordior-verify: phase={name} status=failed error={type(exc).__name__}",
-            file=sys.stderr,
-            flush=True,
-        )
+        details = diagnostic_failure_details(exc)
+        print(f"ordior-verify: phase={name} status=failed {details}", file=sys.stderr, flush=True)
         raise
     print(f"ordior-verify: phase={name} status=passed", flush=True)
     return result
 
 
 def record_failure(errors, phase, error):
-    """Record a fixed phase and exception type without exposing exception text."""
-    print(
-        f"ordior-verify: phase={phase} status=failed error={type(error).__name__}",
-        file=sys.stderr,
-        flush=True,
-    )
+    """Record a fixed phase and classification without exposing exception text."""
+    details = diagnostic_failure_details(error)
+    print(f"ordior-verify: phase={phase} status=failed {details}", file=sys.stderr, flush=True)
     errors.append(error)
+
+
+def diagnostic_failure_details(error):
+    """Return fixed diagnostic fields without including exception messages."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "error_class=timeout"
+    if isinstance(error, DiagnosticFailure):
+        details = f"error_class={error.error_class}"
+        if error.exit_code is not None:
+            details += f" exit_code={error.exit_code}"
+        return details
+    return "error_class=unknown"
 
 
 def run_with_cleanup(action, cleanup, errors):
@@ -599,20 +624,125 @@ def bwrap_prefix(args, runtime):
     ]
 
 
+def with_bwrap_json_status(prefix):
+    """Ask bubblewrap to report sandbox startup and child exit as JSON on stdout."""
+    try:
+        separator = prefix.index("--")
+    except ValueError as exc:
+        raise DiagnosticFailure("unknown") from exc
+    return [*prefix[:separator], "--json-status-fd", "1", *prefix[separator:]]
+
+
+def parse_bwrap_json_status(output):
+    """Separate bubblewrap JSON status records from the fixed version output."""
+    child_started = False
+    child_exit_code = None
+    malformed = False
+    child_output = []
+    for line in output.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            child_output.append(line)
+            continue
+        if not isinstance(record, dict) or not ({"child-pid", "exit-code"} & record.keys()):
+            child_output.append(line)
+            continue
+        if "child-pid" in record:
+            value = record["child-pid"]
+            if not isinstance(value, int) or value < 0 or child_started or child_exit_code is not None:
+                malformed = True
+            else:
+                child_started = True
+        if "exit-code" in record:
+            value = record["exit-code"]
+            if not isinstance(value, int) or not 0 <= value <= 255 or not child_started or child_exit_code is not None:
+                malformed = True
+            else:
+                child_exit_code = value
+    return "\n".join(child_output), child_started, child_exit_code, malformed
+
+
+def verify_bwrap_start(netns, launcher_prefix):
+    """Confirm the agent can execute the fixed bubblewrap binary itself."""
+    try:
+        result = run_in_netns(
+            netns,
+            [*launcher_prefix, "/usr/bin/bwrap", "--version"],
+            check=False,
+            capture=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DiagnosticFailure("timeout") from exc
+    except OSError as exc:
+        raise DiagnosticFailure("bubblewrap_start_failure") from exc
+    if result.returncode != 0:
+        raise DiagnosticFailure("bubblewrap_start_failure", result.returncode)
+    if not version_matches(result.stdout + result.stderr, EXPECTED["bwrap"]):
+        raise DiagnosticFailure("version_mismatch", 0)
+
+
+def verify_bwrap_sandbox_start(netns, agent_prefix):
+    """Exercise only the existing bubblewrap mounts, namespaces, and execution path."""
+    try:
+        result = run_in_netns(
+            netns,
+            [*agent_prefix, "/usr/bin/true"],
+            check=False,
+            capture=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DiagnosticFailure("timeout") from exc
+    except OSError as exc:
+        raise DiagnosticFailure("namespace_mount_permission_failure") from exc
+    if result.returncode != 0:
+        raise DiagnosticFailure("namespace_mount_permission_failure", result.returncode)
+
+
+def verify_cli_version(netns, agent_prefix, executable, expected):
+    """Run a fixed version command and classify launch, exit, timeout, or mismatch."""
+    try:
+        result = run_in_netns(
+            netns,
+            [*agent_prefix, executable, "--version"],
+            check=False,
+            capture=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DiagnosticFailure("timeout") from exc
+    except OSError as exc:
+        raise DiagnosticFailure("cli_exec_failure") from exc
+
+    child_output, child_started, child_exit_code, malformed = parse_bwrap_json_status(result.stdout)
+    if malformed:
+        raise DiagnosticFailure("unknown")
+    if not child_started:
+        if result.returncode != 0:
+            raise DiagnosticFailure("cli_exec_failure", result.returncode)
+        raise DiagnosticFailure("unknown")
+    if child_exit_code is None or result.returncode != child_exit_code:
+        raise DiagnosticFailure("unknown")
+    if child_exit_code != 0:
+        raise DiagnosticFailure("nonzero_exit", child_exit_code)
+    if not version_matches(child_output + result.stderr, expected):
+        raise DiagnosticFailure("version_mismatch", 0)
+
+
 def run_human_tests(args, runtime, netns):
     """Authenticate interactively and run the three isolated, bounded trials."""
     prefix = run_reported_phase("bubblewrap_preflight", lambda: bwrap_prefix(args, runtime))
     cli = str(pathlib.Path(args.claude_bin).resolve())
     node = str(pathlib.Path(args.node_root).resolve() / "bin" / "node")
-    agent_prefix = ["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/setpriv", "--no-new-privs", *prefix]
-
-    def verify_version(executable, expected):
-        result = run_in_netns(netns, [*agent_prefix, executable, "--version"], capture=True)
-        if not version_matches(result.stdout + result.stderr, expected):
-            raise SetupError("unsupported Claude Code or Node.js version inside bubblewrap")
-
-    run_reported_phase("claude_version", lambda: verify_version(cli, EXPECTED["claude"]))
-    run_reported_phase("node_version", lambda: verify_version(node, EXPECTED["node"]))
+    launcher_prefix = ["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/setpriv", "--no-new-privs"]
+    agent_prefix = [*launcher_prefix, *prefix]
+    run_reported_phase("bubblewrap_start", lambda: verify_bwrap_start(netns, launcher_prefix))
+    run_reported_phase("bubblewrap_sandbox_setup", lambda: verify_bwrap_sandbox_start(netns, agent_prefix))
+    version_agent_prefix = [*launcher_prefix, *with_bwrap_json_status(prefix)]
+    run_reported_phase("claude_version", lambda: verify_cli_version(netns, version_agent_prefix, cli, EXPECTED["claude"]))
+    run_reported_phase("node_version", lambda: verify_cli_version(netns, version_agent_prefix, node, EXPECTED["node"]))
     args.login_started = True
     run_reported_phase(
         "oauth_login",
@@ -844,8 +974,7 @@ def main():
     run_with_cleanup(run_integration, cleanup_runtime, errors)
 
     if errors:
-        for error in errors:
-            print(f"ordior-verify: cleanup or test failure: {type(error).__name__}", file=sys.stderr, flush=True)
+        print("ordior-verify: result=failed", file=sys.stderr, flush=True)
         return 1
     print("outer_isolation: cleanup=passed home_removed=true namespace_released=true nat_stopped=true", flush=True)
     return 0
@@ -854,6 +983,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (SetupError, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
-        print(f"ordior-verify: setup failed: {type(error).__name__}", file=sys.stderr, flush=True)
+    except (SetupError, OSError, subprocess.SubprocessError, KeyError, ValueError):
+        print("ordior-verify: phase=supervisor_preflight status=failed error_class=unknown", file=sys.stderr, flush=True)
         sys.exit(1)
