@@ -69,6 +69,53 @@ class StartupPreflightTest(unittest.TestCase):
             with self.assertRaises(supervisor.SetupError):
                 supervisor.create_netns_handle(runtime, runtime.parent / "netns", os.getuid(), os.getgid())
 
+    def test_staged_probe_is_published_read_only_for_agent_runtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            runtime = root / "runtime"
+            (runtime / "bin").mkdir(parents=True)
+            runtime.chmod(0o755)
+            (runtime / "bin").chmod(0o755)
+            source = root / "staged-probe"
+            source.write_bytes(b"fixed probe")
+            published = supervisor.publish_runtime_binary(source, runtime, os.getuid(), os.getgid())
+            self.assertEqual(published.read_bytes(), b"fixed probe")
+            self.assertEqual(published.stat().st_mode & 0o777, 0o555)
+            self.assertEqual(runtime.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((runtime / "bin").stat().st_mode & 0o777, 0o755)
+            self.assertEqual(supervisor.validate_runtime_binary(published, runtime, os.getuid(), os.getgid()), published)
+            with self.assertRaises(FileExistsError):
+                supervisor.publish_runtime_binary(source, runtime, os.getuid(), os.getgid())
+
+    def test_probe_publication_rejects_symlink_parent_and_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "staged-probe"
+            source.write_bytes(b"fixed probe")
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o755)
+            (runtime / "bin").symlink_to(root, target_is_directory=True)
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.publish_runtime_binary(source, runtime, os.getuid(), os.getgid())
+
+            real_runtime = root / "real-runtime"
+            real_runtime.mkdir(mode=0o755)
+            (real_runtime / "bin").mkdir(mode=0o755)
+            runtime_link = root / "runtime-link"
+            runtime_link.symlink_to(real_runtime, target_is_directory=True)
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.publish_runtime_binary(source, runtime_link, os.getuid(), os.getgid())
+
+            safe_runtime = root / "safe-runtime"
+            safe_runtime.mkdir(mode=0o755)
+            (safe_runtime / "bin").mkdir(mode=0o755)
+            outside = root / "outside-probe"
+            outside.write_bytes(b"must remain unchanged")
+            (safe_runtime / "bin" / "permission-probe").symlink_to(outside)
+            with self.assertRaises(FileExistsError):
+                supervisor.publish_runtime_binary(source, safe_runtime, os.getuid(), os.getgid())
+            self.assertEqual(outside.read_bytes(), b"must remain unchanged")
+
     def test_unverified_or_shared_namespace_never_calls_nft(self):
         network = supervisor.NetworkNamespaceState()
         network.shared_identity = "net:[shared]"

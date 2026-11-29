@@ -185,6 +185,24 @@ def ensure_agent_cannot_write(paths, agent):
                 raise SetupError("could not verify configured runtime path permissions")
 
 
+def ensure_agent_can_read_execute(paths, agent):
+    """Require the dedicated UID to traverse parents and read/execute fixed files."""
+    checked = set()
+    for candidate in paths:
+        candidate = pathlib.Path(candidate)
+        for path in (candidate, *candidate.parents):
+            key = str(path)
+            if key in checked:
+                continue
+            checked.add(key)
+            result = run(
+                ["/usr/sbin/runuser", "-u", agent, "--", "/usr/bin/test", "-r", key, "-a", "-x", key],
+                check=False,
+            )
+            if result.returncode != 0:
+                raise SetupError("agent UID cannot read or execute a configured runtime path")
+
+
 def create_netns_handle(runtime, netns, uid=0, gid=0):
     """Create exactly one empty root-owned namespace mountpoint in RuntimeDirectory."""
     runtime = pathlib.Path(runtime).resolve(strict=True)
@@ -202,6 +220,56 @@ def create_netns_handle(runtime, netns, uid=0, gid=0):
         raise
     os.close(descriptor)
     return netns
+
+
+def publish_runtime_binary(source, runtime, uid=0, gid=0):
+    """Copy the staged probe to a root-owned readable RuntimeDirectory path."""
+    runtime = pathlib.Path(runtime)
+    if runtime != runtime.resolve(strict=True):
+        raise SetupError("RuntimeDirectory path must not contain a symlink")
+    runtime_info = runtime.lstat()
+    bin_dir = runtime / "bin"
+    bin_info = bin_dir.lstat()
+    for path, info in ((runtime, runtime_info), (bin_dir, bin_info)):
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o755:
+            raise SetupError("RuntimeDirectory and bin must be fixed-owner 0755 directories")
+    destination = bin_dir / "permission-probe"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(destination, flags, 0o500)
+    try:
+        os.fchown(descriptor, uid, gid)
+        with open(source, "rb") as original, os.fdopen(descriptor, "wb") as published:
+            shutil.copyfileobj(original, published)
+            published.flush()
+            os.fchmod(published.fileno(), 0o555)
+        validate_runtime_binary(destination, runtime, uid, gid)
+        return destination
+    except Exception:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        destination.unlink()
+        raise
+
+
+def validate_runtime_binary(binary, runtime, uid=0, gid=0):
+    """Require the probe and every RuntimeDirectory parent to have fixed safe modes."""
+    runtime = pathlib.Path(runtime)
+    if runtime != runtime.resolve(strict=True):
+        raise SetupError("RuntimeDirectory path must not contain a symlink")
+    expected = runtime / "bin" / "permission-probe"
+    binary = pathlib.Path(binary)
+    if binary != expected:
+        raise SetupError("runtime probe path is outside the fixed bin directory")
+    for path, mode in ((runtime, 0o755), (runtime / "bin", 0o755)):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode:
+            raise SetupError("runtime probe parent is not a fixed-owner searchable directory")
+    info = binary.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o555:
+        raise SetupError("runtime probe is not a fixed-owner regular 0555 file")
+    return binary
 
 
 def run_in_netns(netns, command, *, input_text=None, check=True, capture=False, timeout=30):
@@ -441,8 +509,9 @@ def synthetic_identity(runtime, agent):
 def bwrap_prefix(args, runtime):
     """Build the fixed read-only runtime view and isolated writable fixtures."""
     cli, cli_root, node, node_root = validate_runtime_paths(args.claude_bin, args.claude_root, args.node_root)
-    binary = pathlib.Path(args.binary).resolve(strict=True)
-    ensure_agent_cannot_write((cli, cli_root, node, node_root), args.agent_user)
+    binary = validate_runtime_binary(runtime / "bin" / "permission-probe", runtime)
+    ensure_agent_cannot_write((cli, cli_root, node, node_root, binary), args.agent_user)
+    ensure_agent_can_read_execute((binary,), args.agent_user)
     if not pathlib.Path("/usr/lib").exists() or not pathlib.Path("/lib64").exists():
         raise SetupError("required runtime library mount is missing")
     if not pathlib.Path("/etc/ssl/certs").is_dir():
@@ -600,6 +669,7 @@ def main():
             raise SetupError(f"{name} path does not exist")
 
     make_fixture(runtime, args.agent_user)
+    publish_runtime_binary(args.binary, runtime)
     synthetic_identity(runtime, args.agent_user)
     netns = runtime / "netns"
     network = NetworkNamespaceState()
