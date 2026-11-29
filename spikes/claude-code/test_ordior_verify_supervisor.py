@@ -41,6 +41,11 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         self.assertIsNone(exit_code)
         self.assertTrue(malformed)
 
+    def test_cli_launcher_attempts_only_the_fixed_version_command(self):
+        self.assertIn("os.execv(sys.argv[1], sys.argv[1:])", supervisor.CLI_EXEC_LAUNCHER)
+        self.assertIn(supervisor.CLI_EXEC_FAILURE_MARKER, supervisor.CLI_EXEC_LAUNCHER)
+        self.assertEqual(supervisor.CLI_EXEC_LAUNCHER.count("os.execv("), 1)
+
     def test_bubblewrap_start_failure_has_fixed_class_and_exit_code(self):
         result = mock.Mock(returncode=126, stdout="private output", stderr="private error")
         with mock.patch.object(supervisor, "run_in_netns", return_value=result):
@@ -80,7 +85,20 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         netns = pathlib.Path("/run/netns")
         command = (["runuser", "bwrap"], "/opt/claude/bin/claude", "2.1.330")
         cases = (
-            (mock.Mock(returncode=126, stdout="", stderr="private"), "cli_exec_failure", 126),
+            (
+                mock.Mock(returncode=126, stdout="", stderr="private"),
+                "namespace_mount_permission_failure",
+                126,
+            ),
+            (
+                mock.Mock(
+                    returncode=125,
+                    stdout='{"child-pid":17}\n{"exit-code":125}\n',
+                    stderr=f"{supervisor.CLI_EXEC_FAILURE_MARKER}\n",
+                ),
+                "cli_exec_failure",
+                125,
+            ),
             (
                 mock.Mock(
                     returncode=23,

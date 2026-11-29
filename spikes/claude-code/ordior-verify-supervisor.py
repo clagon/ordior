@@ -32,6 +32,18 @@ EXPECTED = {
     "node": "v24.22.3",
     "claude": "2.1.330",
 }
+
+CLI_EXEC_FAILURE_MARKER = "ORDIOR_CLI_EXEC_FAILED"
+CLI_EXEC_LAUNCHER = "\n".join(
+    (
+        "import os, sys",
+        "try:",
+        "    os.execv(sys.argv[1], sys.argv[1:])",
+        "except OSError:",
+        f"    sys.stderr.write('{CLI_EXEC_FAILURE_MARKER}\\n')",
+        "    sys.exit(125)",
+    )
+)
 TABLE = "ordior_egress"
 MOUNTED_PATHS = []
 WORK_DEADLINE = None
@@ -706,7 +718,7 @@ def verify_cli_version(netns, agent_prefix, executable, expected):
     try:
         result = run_in_netns(
             netns,
-            [*agent_prefix, executable, "--version"],
+            [*agent_prefix, "/usr/bin/python3", "-c", CLI_EXEC_LAUNCHER, executable, "--version"],
             check=False,
             capture=True,
             timeout=30,
@@ -721,10 +733,12 @@ def verify_cli_version(netns, agent_prefix, executable, expected):
         raise DiagnosticFailure("unknown")
     if not child_started:
         if result.returncode != 0:
-            raise DiagnosticFailure("cli_exec_failure", result.returncode)
+            raise DiagnosticFailure("namespace_mount_permission_failure", result.returncode)
         raise DiagnosticFailure("unknown")
     if child_exit_code is None or result.returncode != child_exit_code:
         raise DiagnosticFailure("unknown")
+    if result.stderr.splitlines() == [CLI_EXEC_FAILURE_MARKER]:
+        raise DiagnosticFailure("cli_exec_failure", child_exit_code)
     if child_exit_code != 0:
         raise DiagnosticFailure("nonzero_exit", child_exit_code)
     if not version_matches(child_output + result.stderr, expected):
