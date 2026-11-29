@@ -82,7 +82,7 @@ service_status=$?
 set -e
 
 runtime_dir="/run/$unit"
-if [[ -e "$runtime_dir" ]]; then
+if [[ -e "$runtime_dir" || -L "$runtime_dir" ]]; then
 	echo 'Temporary systemd RuntimeDirectory remains after service exit.' >&2
 	service_status=1
 fi
@@ -93,7 +93,7 @@ if [[ "$load_state" != not-found && ( "$load_state" != loaded || "$active_state"
 	echo 'Temporary systemd unit is not not-found or loaded/inactive.' >&2
 	service_status=1
 fi
-if [[ -n "$tasks_current" && "$tasks_current" != 0 ]]; then
+if [[ "$load_state" == loaded && "$tasks_current" != 0 ]]; then
 	echo 'Temporary systemd cgroup still has live tasks.' >&2
 	service_status=1
 fi
