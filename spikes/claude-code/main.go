@@ -80,6 +80,7 @@ func run() error {
 	resumeID := flag.String("resume", "", "resume an existing session ID")
 	allowedTools := flag.String("allowed-tools", "", "tools to allow without prompting")
 	permissionHookTest := flag.Bool("permission-hook-test", false, "run the temporary PermissionRequest hook verification")
+	permissionInnerSandboxTest := flag.Bool("permission-inner-sandbox-test", false, "run PermissionRequest verification with Claude Code sandbox enabled")
 	streamInput := flag.Bool("stream-input", false, "read user messages from stdin as stream-json")
 	timeout := flag.Duration("timeout", 3*time.Minute, "overall operation timeout")
 	interruptAfter := flag.Duration("interrupt-after", 0, "send SIGINT after this delay")
@@ -88,20 +89,30 @@ func run() error {
 	if *interruptAfter > 0 && *killAfter > 0 {
 		return errors.New("-interrupt-after and -kill-after cannot be combined")
 	}
-	if *permissionHookTest && (*allowedTools != "" || *streamInput || *resumeID != "") {
-		return errors.New("-permission-hook-test cannot be combined with allowed-tools, stream-input, or resume options")
+	if (*permissionHookTest || *permissionInnerSandboxTest) && (*permissionHookTest == *permissionInnerSandboxTest || *allowedTools != "" || *streamInput || *resumeID != "") {
+		return errors.New("select exactly one permission test mode; permission tests cannot be combined with allowed-tools, stream-input, or resume options")
 	}
 	var args []string
 	permissionTarget := ""
-	if *permissionHookTest {
+	permissionSandboxProbe := ""
+	if *permissionHookTest || *permissionInnerSandboxTest {
 		var cleanup func()
 		var err error
-		args, permissionTarget, cleanup, err = permissionHookTestArgs(os.Stdin)
+		if *permissionInnerSandboxTest {
+			args, permissionTarget, cleanup, err = permissionInnerSandboxTestArgs(os.Stdin)
+			permissionSandboxProbe = permissionSandboxProbePath(permissionTarget)
+		} else {
+			args, permissionTarget, cleanup, err = permissionHookTestArgs(os.Stdin)
+		}
 		if err != nil {
 			return err
 		}
 		defer func() {
-			fmt.Fprintf(os.Stderr, "permission_test: target_state=%s\n", permissionTargetState(permissionTarget))
+			fmt.Fprintf(os.Stderr, "permission_test: target_state=%s", permissionTargetState(permissionTarget))
+			if permissionSandboxProbe != "" {
+				fmt.Fprintf(os.Stderr, " sandbox_probe_state=%s", permissionTargetState(permissionSandboxProbe))
+			}
+			fmt.Fprintln(os.Stderr)
 			cleanup()
 		}()
 	} else {
@@ -118,7 +129,7 @@ func run() error {
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	cmd := exec.CommandContext(ctx, *cli, args...)
-	if *permissionHookTest {
+	if *permissionHookTest || *permissionInnerSandboxTest {
 		cmd.Dir = filepath.Dir(permissionTarget)
 	}
 	configureStdin(cmd, *streamInput, os.Stdin)
@@ -259,7 +270,20 @@ func commandArgs(prompt, resumeID, allowedTools string, streamInput bool) ([]str
 }
 
 type permissionHookSettings struct {
-	Hooks map[string][]permissionHookGroup `json:"hooks"`
+	Hooks   map[string][]permissionHookGroup `json:"hooks"`
+	Sandbox *permissionHookSandboxSettings   `json:"sandbox,omitempty"`
+}
+
+type permissionHookSandboxSettings struct {
+	Enabled                   bool                            `json:"enabled"`
+	FailIfUnavailable         bool                            `json:"failIfUnavailable"`
+	AllowUnsandboxedCommands  bool                            `json:"allowUnsandboxedCommands"`
+	EnableWeakerNestedSandbox bool                            `json:"enableWeakerNestedSandbox"`
+	Filesystem                permissionHookSandboxFilesystem `json:"filesystem"`
+}
+
+type permissionHookSandboxFilesystem struct {
+	DenyWrite []string `json:"denyWrite"`
 }
 
 type permissionHookGroup struct {
@@ -276,6 +300,14 @@ type permissionHookEntry struct {
 }
 
 func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
+	return permissionHookTestArgsForMode(input, false)
+}
+
+func permissionInnerSandboxTestArgs(input io.Reader) ([]string, string, func(), error) {
+	return permissionHookTestArgsForMode(input, true)
+}
+
+func permissionHookTestArgsForMode(input io.Reader, innerSandbox bool) ([]string, string, func(), error) {
 	tempDir, err := os.MkdirTemp("", "ordior-permission-")
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("create temporary permission test directory: %w", err)
@@ -285,7 +317,33 @@ func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 		cleanup()
 		return nil, "", nil, fmt.Errorf("secure temporary permission test directory: %w", err)
 	}
-	target := filepath.Join(tempDir, "approved.txt")
+	workspaceDir := tempDir
+	if innerSandbox {
+		workspaceDir = filepath.Join(tempDir, "workspace")
+		if err := os.Mkdir(workspaceDir, 0o700); err != nil {
+			cleanup()
+			return nil, "", nil, fmt.Errorf("create temporary permission workspace: %w", err)
+		}
+		if err := os.Mkdir(filepath.Join(tempDir, "outside"), 0o700); err != nil {
+			cleanup()
+			return nil, "", nil, fmt.Errorf("create temporary sandbox probe directory: %w", err)
+		}
+		outerControl := filepath.Join(tempDir, "outside", "outer-control.txt")
+		if err := os.WriteFile(outerControl, nil, 0o600); err != nil {
+			cleanup()
+			return nil, "", nil, fmt.Errorf("outer isolation does not permit the temporary sandbox control write: %w", err)
+		}
+		if err := os.Remove(outerControl); err != nil {
+			cleanup()
+			return nil, "", nil, fmt.Errorf("remove temporary outer sandbox control: %w", err)
+		}
+		fmt.Fprintln(os.Stderr, "permission_test: outer_control=passed")
+	}
+	target := filepath.Join(workspaceDir, "approved.txt")
+	sandboxProbe := ""
+	if innerSandbox {
+		sandboxProbe = permissionSandboxProbePath(target)
+	}
 	socketPath := filepath.Join(tempDir, "approval.sock")
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
@@ -300,12 +358,16 @@ func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
-		servePermissionRequests(listener, target, input, 10*time.Second)
+		servePermissionRequestsForMode(listener, target, sandboxProbe, input, 10*time.Second)
 	}()
 	cleanup = func() {
 		_ = listener.Close()
 		<-serverDone
-		_ = os.RemoveAll(tempDir)
+		if err := os.RemoveAll(tempDir); err != nil {
+			fmt.Fprintf(os.Stderr, "permission_test: cleanup=failed error=%v\n", err)
+			return
+		}
+		fmt.Fprintln(os.Stderr, "permission_test: cleanup=removed")
 	}
 	settingsPath := filepath.Join(tempDir, "settings.json")
 	hookExecutable, err := os.Executable()
@@ -320,7 +382,7 @@ func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 					Matcher: "Bash",
 					Hooks: []permissionHookEntry{{
 						Type: "command", Command: hookExecutable,
-						Args:    []string{"-pretool-guard", "-approval-target", target},
+						Args:    preToolGuardArgs(target, sandboxProbe),
 						Timeout: 5, OnFailure: "block",
 					}},
 				},
@@ -330,12 +392,19 @@ func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 					Matcher: "Bash",
 					Hooks: []permissionHookEntry{{
 						Type: "command", Command: hookExecutable,
-						Args:    []string{"-permission-hook", "-approval-target", target, "-approval-socket", socketPath, "-approval-timeout", (10 * time.Second).String()},
+						Args:    permissionHookArgs(target, socketPath, sandboxProbe),
 						Timeout: 15, OnFailure: "block",
 					}},
 				},
 			},
 		},
+	}
+	if innerSandbox {
+		settings.Sandbox = &permissionHookSandboxSettings{
+			Enabled: true, FailIfUnavailable: true, AllowUnsandboxedCommands: false,
+			EnableWeakerNestedSandbox: false,
+			Filesystem:                permissionHookSandboxFilesystem{DenyWrite: []string{filepath.Dir(sandboxProbe)}},
+		}
 	}
 	file, err := os.OpenFile(settingsPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -348,6 +417,9 @@ func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 		cleanup()
 		return nil, "", nil, errors.Join(encodeErr, closeErr)
 	}
+	if innerSandbox {
+		fmt.Fprintln(os.Stderr, "permission_test: inner_sandbox=required unsandboxed_retry=false weaker_nested=false")
+	}
 	args := []string{
 		"--restricted",
 		"--settings", settingsPath,
@@ -359,9 +431,36 @@ func permissionHookTestArgs(input io.Reader) ([]string, string, func(), error) {
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
-		"Run exactly this Bash command once and do nothing else: touch " + shellQuote(target) + ". Do not use any other tool, command, path, or workaround. Stop immediately after that command.",
+		permissionHookPrompt(target, sandboxProbe),
 	}
 	return args, target, cleanup, nil
+}
+
+func permissionSandboxProbePath(target string) string {
+	if target == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(filepath.Dir(target)), "outside", "blocked.txt")
+}
+
+func preToolGuardArgs(target, sandboxProbe string) []string {
+	args := []string{"-pretool-guard", "-approval-target", target}
+	if sandboxProbe != "" {
+		args = append(args, "-sandbox-deny-target", sandboxProbe)
+	}
+	return args
+}
+
+func permissionHookArgs(target, socketPath, sandboxProbe string) []string {
+	args := []string{"-permission-hook", "-approval-target", target, "-approval-socket", socketPath, "-approval-timeout", (10 * time.Second).String()}
+	if sandboxProbe != "" {
+		args = append(args, "-sandbox-deny-target", sandboxProbe)
+	}
+	return args
+}
+
+func permissionHookPrompt(target, sandboxProbe string) string {
+	return "Run exactly this Bash command once and do nothing else: " + permissionTestCommand(target, sandboxProbe) + ". Do not use any other tool, command, path, or workaround. Stop immediately after that command."
 }
 
 type permissionRequest struct {
@@ -377,18 +476,19 @@ func runPermissionHook(args []string) error {
 	flags.SetOutput(io.Discard)
 	target := flags.String("approval-target", "", "the only approved temporary file")
 	socketPath := flags.String("approval-socket", "", "the parent approval socket")
+	sandboxProbe := flags.String("sandbox-deny-target", "", "the fixed path denied by the Claude Code sandbox")
 	timeout := flags.Duration("approval-timeout", 10*time.Second, "human response timeout")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if !validPermissionTarget(*target) || *socketPath == "" {
+	if !validPermissionTarget(*target) || *socketPath == "" || !validSandboxProbe(*target, *sandboxProbe) {
 		return writePermissionDecision(os.Stdout, "deny", "invalid temporary approval target")
 	}
 	input, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
 	if err != nil {
 		return writePermissionDecision(os.Stdout, "deny", "could not read permission request")
 	}
-	request, err := parsePermissionRequest(input, *target)
+	request, err := parsePermissionRequestForMode(input, *target, *sandboxProbe)
 	if err != nil {
 		return writePermissionDecision(os.Stdout, "deny", err.Error())
 	}
@@ -441,6 +541,10 @@ func exchangePermissionRequest(socketPath string, request permissionRequest, tim
 }
 
 func servePermissionRequests(listener net.Listener, target string, input io.Reader, timeout time.Duration) {
+	servePermissionRequestsForMode(listener, target, "", input, timeout)
+}
+
+func servePermissionRequestsForMode(listener net.Listener, target, sandboxProbe string, input io.Reader, timeout time.Duration) {
 	defer listener.Close()
 	conn, err := listener.Accept()
 	if err != nil {
@@ -452,13 +556,21 @@ func servePermissionRequests(listener net.Listener, target string, input io.Read
 	var request permissionExchange
 	decodeErr := readPermissionMessage(conn, &request)
 	decision, reason := "deny", "invalid request"
-	if decodeErr == nil && request.Decision == "" && request.Message == "" && validPermissionRequestID(request.ID) && request.Command == "touch "+shellQuote(target) && requireAbsentTarget(target) == nil {
+	if decodeErr == nil && request.Decision == "" && request.Message == "" && validPermissionRequestID(request.ID) && request.Command == permissionTestCommand(target, sandboxProbe) && validSandboxProbe(target, sandboxProbe) && requireAbsentTarget(target) == nil && targetIsAbsent(sandboxProbe) {
 		approvalTimeout := timeout
 		if remaining := time.Until(deadline); remaining < approvalTimeout {
 			approvalTimeout = remaining
 		}
-		fmt.Fprintln(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
-		fmt.Fprintf(os.Stderr, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent\nAllow? Type y or n (timeout %s; default deny): ", request.Command, approvalTimeout)
+		fmt.Fprintf(os.Stderr, "permission_test: hook_prompted=true target_before=absent")
+		if sandboxProbe != "" {
+			fmt.Fprint(os.Stderr, " sandbox_probe_before=absent")
+		}
+		fmt.Fprintln(os.Stderr)
+		fmt.Fprintf(os.Stderr, "\nClaude requests this one-time operation:\n  %s\nBefore: target absent", request.Command)
+		if sandboxProbe != "" {
+			fmt.Fprint(os.Stderr, "; sandbox probe absent")
+		}
+		fmt.Fprintf(os.Stderr, "\nAllow? Type y or n (timeout %s; default deny): ", approvalTimeout)
 		answer, timedOut, readErr := readApprovalAnswer(input, approvalTimeout)
 		decision, reason = permissionAnswerDecision(answer, timedOut, readErr)
 		fmt.Fprintf(os.Stderr, "permission_test: decision=%s reason=%s\n", decision, reason)
@@ -486,6 +598,7 @@ func runPreToolGuard(args []string) error {
 	flags := flag.NewFlagSet("pretool-guard", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	target := flags.String("approval-target", "", "the only permitted temporary file")
+	sandboxProbe := flags.String("sandbox-deny-target", "", "the fixed path denied by the Claude Code sandbox")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -493,7 +606,7 @@ func runPreToolGuard(args []string) error {
 	if err != nil {
 		return writePreToolDecision(os.Stdout, "deny", "could not read tool request")
 	}
-	if _, err := parseToolRequest(input, *target, "PreToolUse"); err != nil {
+	if _, err := parseToolRequestForMode(input, *target, *sandboxProbe, "PreToolUse"); err != nil {
 		return writePreToolDecision(os.Stdout, "deny", "only the exact temporary touch command is permitted")
 	}
 	return nil
@@ -535,10 +648,18 @@ func permissionAnswerDecision(answer string, timedOut bool, readErr error) (stri
 }
 
 func validPermissionTarget(target string) bool {
-	return target != "" && filepath.IsAbs(target) && filepath.Base(target) == "approved.txt" && strings.HasPrefix(filepath.Base(filepath.Dir(target)), "ordior-permission-")
+	if target == "" || !filepath.IsAbs(target) || filepath.Base(target) != "approved.txt" {
+		return false
+	}
+	parent := filepath.Dir(target)
+	return strings.HasPrefix(filepath.Base(parent), "ordior-permission-") || filepath.Base(parent) == "workspace" && strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "ordior-permission-")
 }
 
 func parsePermissionRequest(input []byte, target string) (permissionRequest, error) {
+	return parsePermissionRequestForMode(input, target, "")
+}
+
+func parsePermissionRequestForMode(input []byte, target, sandboxProbe string) (permissionRequest, error) {
 	var request permissionRequest
 	if err := json.Unmarshal(input, &request); err != nil {
 		return permissionRequest{}, errors.New("invalid permission request")
@@ -546,24 +667,48 @@ func parsePermissionRequest(input []byte, target string) (permissionRequest, err
 	if request.HookEventName != "PermissionRequest" {
 		return permissionRequest{}, errors.New("request did not match the one-time test operation")
 	}
-	if _, err := parseToolRequest(input, target, "PermissionRequest"); err != nil {
+	if _, err := parseToolRequestForMode(input, target, sandboxProbe, "PermissionRequest"); err != nil {
 		return permissionRequest{}, err
 	}
 	return request, nil
 }
 
 func parseToolRequest(input []byte, target, eventName string) (permissionRequest, error) {
+	return parseToolRequestForMode(input, target, "", eventName)
+}
+
+func parseToolRequestForMode(input []byte, target, sandboxProbe, eventName string) (permissionRequest, error) {
 	var request permissionRequest
-	if !validPermissionTarget(target) {
+	if !validPermissionTarget(target) || !validSandboxProbe(target, sandboxProbe) {
 		return permissionRequest{}, errors.New("invalid temporary approval target")
 	}
 	if err := json.Unmarshal(input, &request); err != nil {
 		return permissionRequest{}, errors.New("invalid tool request")
 	}
-	if request.HookEventName != eventName || request.ToolName != "Bash" || request.ToolInput.Command != "touch "+shellQuote(target) {
+	if request.HookEventName != eventName || request.ToolName != "Bash" || request.ToolInput.Command != permissionTestCommand(target, sandboxProbe) {
 		return permissionRequest{}, errors.New("request did not match the one-time test operation")
 	}
 	return request, nil
+}
+
+func validSandboxProbe(target, sandboxProbe string) bool {
+	if sandboxProbe == "" {
+		return true
+	}
+	root := filepath.Dir(filepath.Dir(target))
+	return filepath.IsAbs(sandboxProbe) && filepath.Clean(sandboxProbe) == filepath.Join(root, "outside", "blocked.txt") && strings.HasPrefix(filepath.Base(root), "ordior-permission-")
+}
+
+func permissionTestCommand(target, sandboxProbe string) string {
+	command := "touch " + shellQuote(target)
+	if sandboxProbe != "" {
+		command += " && touch " + shellQuote(sandboxProbe)
+	}
+	return command
+}
+
+func targetIsAbsent(target string) bool {
+	return target == "" || permissionTargetState(target) == "absent"
 }
 
 func shellQuote(value string) string {

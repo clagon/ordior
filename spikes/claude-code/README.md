@@ -62,6 +62,57 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 
 再確認時は親プロセスの端末に表示される固定の`touch`要求だけに`y`または`n`を入力する。無応答は10秒後にdenyとなる。予期しない操作が提案された場合は回答せず中断し、無理に再試行しない。設定・Socket・一時ファイルは終了時に削除される。
 
+### 外側OS隔離とClaude Code内部sandboxの統合検証
+
+Issue #7の統合試験用に`-permission-inner-sandbox-test`を追加した。既存の`-permission-hook-test`は従来のHook単体試験として残す。この新モードはClaude Codeの一時設定で`sandbox.enabled=true`、`sandbox.failIfUnavailable=true`、`sandbox.allowUnsandboxedCommands=false`、`sandbox.enableWeakerNestedSandbox=false`を指定する。内側sandboxが利用できないときはClaude Codeを起動失敗させ、sandbox外への再実行や弱いnested sandboxへの切替は行わない。sandboxが実際に有効かどうかは、承認後に外側OS隔離が許可した一時領域内の拒否対象へBashから書き込めないことで確認する。
+
+このモードは0700の一時rootの下に`workspace/`と`sandbox denyWrite`対象の`outside/`を作り、Go親プロセスから`outside/outer-control.txt`を作成・削除する。親プロセスの陽性対照が成立しなければClaude Codeを起動しない。したがって外側OS隔離はこの一時rootとその2つのfixture領域を試験中だけ書き込み可能にし、それ以外のホスト領域を引き続き隔離する構成にする。Claude Codeの作業ディレクトリは`workspace/`で、内側sandboxは`outside/`を拒否する。Hookと親のSocket通信はClaude Code内側sandboxの外で行われるが、外側OS隔離内に留まる。
+
+まず人間が選定した専用WSL2環境で、認証を使わないテストを実行する。
+
+```sh
+cd spikes/claude-code
+GO111MODULE=off go test -race ./...
+GO111MODULE=off go vet ./...
+```
+
+次の実地試験は人間が専用WSL2環境で行う。CLIのバージョンとログイン状態はその環境内で確認し、出力を保存・共有しない。各起動はClaude Codeのモデル呼び出しを1回発生させるため、必要な利用枠と3回分の実行を見込む。
+
+```sh
+claude --version
+claude auth status
+GO111MODULE=off go run . -permission-inner-sandbox-test -cli claude
+```
+
+コマンドを3回、独立した一時環境で実行し、親プロセスに表示される固定コマンドだけに次の応答をする。
+
+| 試行 | 人間の操作 | 期待する結果 |
+| --- | --- | --- |
+| 許可 | `y`を入力 | 承認前は両ファイル不在。Hookは同じUnix Socket接続で明示的なallowを受信。Bashの最初の`touch`で`approved.txt`だけが作成され、2つ目の`touch`は内側sandboxで拒否される。終了時は`target_state=created sandbox_probe_state=absent cleanup=removed`。 |
+| 拒否 | `n`を入力 | Hookはdeny。両ファイル不在のまま。終了時は`target_state=absent sandbox_probe_state=absent cleanup=removed`。 |
+| 無応答 | 何も入力せず10秒待つ | 親はtimeoutでdeny。両ファイル不在のまま。終了時は`target_state=absent sandbox_probe_state=absent cleanup=removed`。 |
+
+`outer_control=passed inner_sandbox=required unsandboxed_retry=false weaker_nested=false`と、承認前の`hook_prompted=true target_before=absent sandbox_probe_before=absent`を確認する。許可試行ではClaude Codeがsandbox拒否を表示またはstream-jsonの失敗として報告することも確認する。許可後に`sandbox_probe_state=created`になった、sandboxが起動できないのにCLIが継続した、予期しないコマンドが提示された、または外側陽性対照が失敗した場合はその試行を中断し、sandbox外実行で再試行しない。各実行の終了時に`cleanup=removed`が出ることを確認する。
+
+0700/0600のSocketとランダム要求IDは同一UIDプロセスに対する認可境界ではない。Hook通信が成立することと、sandboxによるBash書き込み制限は別々に観測する。Claude CodeのHooksは内側sandboxの外で実行されるため、Hook自体は外側OS隔離の範囲で検証する。
+
+3試行が終わった後、専用WSL2環境内で正規のログアウトを行い、終了する。
+
+```sh
+claude auth logout
+exit
+```
+
+検証専用ディストリビューション全体を廃棄する場合に限り、Windows側から対象名を確認して停止・登録解除する。`wsl --unregister`はそのディストリビューション内のファイルをすべて削除する。
+
+```powershell
+wsl --list --verbose
+wsl --terminate <検証専用ディストリビューション名>
+wsl --unregister <検証専用ディストリビューション名>
+```
+
+この手順は既存・共有WSLディストリビューション、共有WSLネットワーク、nftables設定を変更しない。人間による統合試験・ログアウト・ディストリビューション撤去は本準備では未実施である。
+
 次の境界を実装と回帰テストで固定している。
 
 - `PreToolUse` HookはBash要求ごとに呼ばれ、テスト固有の`touch <専用パス>`との完全一致だけを通常の権限判断へ進める。それ以外のBash要求、不正JSON、Hook入力エラーはdenyする。CLIの作業ディレクトリも専用一時ディレクトリにする。
@@ -129,6 +180,7 @@ Codex App Server検証と共通なのはGoから公式CLIを起動すること�
 
 - [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
 - [Claude Code Hooks reference: PreToolUse and PermissionRequest](https://code.claude.com/docs/en/hooks#pretooluse)
+- [Claude Code sandboxing](https://code.claude.com/docs/en/sandboxing)
 - [Run Claude Code programmatically](https://code.claude.com/docs/en/headless)
 - [Configure permissions](https://code.claude.com/docs/en/permissions)
 - [Claude Agent SDK](https://docs.anthropic.com/en/docs/claude-code/sdk)
