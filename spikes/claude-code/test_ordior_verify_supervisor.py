@@ -1,9 +1,12 @@
 """Regression tests for the human-operated outer isolation supervisor."""
 
 import importlib.util
+import os
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 
 sys.dont_write_bytecode = True
@@ -25,6 +28,65 @@ class VersionMatchTest(unittest.TestCase):
     def test_systemd_requires_expected_major(self):
         self.assertTrue(supervisor.version_matches("systemd 255 (255.4)", "systemd 255"))
         self.assertFalse(supervisor.version_matches("systemd 2550", "systemd 255"))
+
+
+class StartupPreflightTest(unittest.TestCase):
+    """Cover auth-free startup guards before privileged integration work."""
+
+    def test_empty_agent_process_list_accepts_ps_status_one(self):
+        supervisor.check_agent_idle_result(1, "", "")
+
+    def test_agent_process_list_rejects_output_or_ambiguous_status(self):
+        for result in ((0, "123\n", ""), (1, "", "warning"), (2, "", "")):
+            with self.subTest(result=result), self.assertRaises(supervisor.SetupError):
+                supervisor.check_agent_idle_result(*result)
+
+    def test_cli_and_node_may_live_under_separate_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            cli_root = root / "claude-cli"
+            node_root = root / "node-runtime"
+            (cli_root / "bin").mkdir(parents=True)
+            (node_root / "bin").mkdir(parents=True)
+            cli = cli_root / "bin" / "claude"
+            node = node_root / "bin" / "node"
+            cli.write_text("#!/bin/sh\n", encoding="ascii")
+            node.write_text("#!/bin/sh\n", encoding="ascii")
+            cli.chmod(0o755)
+            node.chmod(0o755)
+            resolved = supervisor.validate_runtime_paths(cli, cli_root, node_root)
+            self.assertEqual(resolved, (cli, cli_root, node, node_root))
+
+    def test_namespace_handle_is_exclusive_and_confined(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = pathlib.Path(temporary)
+            handle = runtime / "netns"
+            supervisor.create_netns_handle(runtime, handle, os.getuid(), os.getgid())
+            self.assertEqual(handle.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                supervisor.create_netns_handle(runtime, handle, os.getuid(), os.getgid())
+            self.assertTrue(handle.is_file())
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.create_netns_handle(runtime, runtime.parent / "netns", os.getuid(), os.getgid())
+
+    def test_unverified_or_shared_namespace_never_calls_nft(self):
+        network = supervisor.NetworkNamespaceState()
+        network.shared_identity = "net:[shared]"
+        network.identity = "net:[shared]"
+        network.separated = True
+        with mock.patch.object(supervisor, "run_in_netns") as run_in_netns:
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.run_nft(network, pathlib.Path("/run/unit/netns"), ["/usr/sbin/nft", "list", "tables"])
+            run_in_netns.assert_not_called()
+
+    def test_network_guard_failure_does_not_qualify_for_cleanup_nft(self):
+        network = supervisor.NetworkNamespaceState()
+        network.handle_created = True
+        network.shared_identity = "net:[shared]"
+        with mock.patch.object(supervisor, "run_in_netns") as run_in_netns:
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.run_nft(network, pathlib.Path("/run/unit/netns"), ["/usr/sbin/nft", "delete", "table", "inet", supervisor.TABLE])
+            run_in_netns.assert_not_called()
 
 
 if __name__ == "__main__":

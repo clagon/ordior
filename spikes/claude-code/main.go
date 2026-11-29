@@ -88,6 +88,7 @@ func run() (runErr error) {
 	allowedTools := flag.String("allowed-tools", "", "tools to allow without prompting")
 	permissionHookTest := flag.Bool("permission-hook-test", false, "run the temporary PermissionRequest hook verification")
 	permissionInnerSandboxTest := flag.Bool("permission-inner-sandbox-test", false, "run PermissionRequest verification with Claude Code sandbox enabled")
+	permissionExpectedOutcome := flag.String("permission-expected-outcome", "", "required expected PermissionRequest outcome: allow, human_deny, or timeout")
 	streamInput := flag.Bool("stream-input", false, "read user messages from stdin as stream-json")
 	timeout := flag.Duration("timeout", 3*time.Minute, "overall operation timeout")
 	interruptAfter := flag.Duration("interrupt-after", 0, "send SIGINT after this delay")
@@ -99,6 +100,12 @@ func run() (runErr error) {
 	if (*permissionHookTest || *permissionInnerSandboxTest) && (*permissionHookTest == *permissionInnerSandboxTest || *allowedTools != "" || *streamInput || *resumeID != "") {
 		return errors.New("select exactly one permission test mode; permission tests cannot be combined with allowed-tools, stream-input, or resume options")
 	}
+	if *permissionInnerSandboxTest && !validPermissionExpectedOutcome(*permissionExpectedOutcome) {
+		return errors.New("inner sandbox permission test requires -permission-expected-outcome allow, human_deny, or timeout")
+	}
+	if !*permissionInnerSandboxTest && *permissionExpectedOutcome != "" {
+		return errors.New("-permission-expected-outcome is available only with -permission-inner-sandbox-test")
+	}
 	var args []string
 	permissionTarget := ""
 	permissionSandboxProbe := ""
@@ -107,7 +114,7 @@ func run() (runErr error) {
 		var cleanup func() error
 		var err error
 		if *permissionInnerSandboxTest {
-			args, permissionTarget, cleanup, permissionAudit, err = permissionInnerSandboxTestArgs(os.Stdin)
+			args, permissionTarget, cleanup, permissionAudit, err = permissionInnerSandboxTestArgs(os.Stdin, *permissionExpectedOutcome)
 			permissionSandboxProbe = permissionSandboxProbePath(permissionTarget)
 		} else {
 			args, permissionTarget, cleanup, _, err = permissionHookTestArgs(os.Stdin)
@@ -382,6 +389,7 @@ type permissionHookEntry struct {
 
 type permissionTestAudit struct {
 	outcomes           <-chan permissionHookOutcome
+	expectedOutcome    string
 	target             string
 	sandboxProbe       string
 	probeResult        string
@@ -399,14 +407,23 @@ type permissionTestAudit struct {
 }
 
 func permissionHookTestArgs(input io.Reader) ([]string, string, func() error, *permissionTestAudit, error) {
-	return permissionHookTestArgsForMode(input, false)
+	return permissionHookTestArgsForMode(input, false, "")
 }
 
-func permissionInnerSandboxTestArgs(input io.Reader) ([]string, string, func() error, *permissionTestAudit, error) {
-	return permissionHookTestArgsForMode(input, true)
+func permissionInnerSandboxTestArgs(input io.Reader, expectedOutcome string) ([]string, string, func() error, *permissionTestAudit, error) {
+	if !validPermissionExpectedOutcome(expectedOutcome) {
+		return nil, "", nil, nil, errors.New("expected PermissionRequest outcome must be allow, human_deny, or timeout")
+	}
+	return permissionHookTestArgsForMode(input, true, expectedOutcome)
 }
 
-func permissionHookTestArgsForMode(input io.Reader, innerSandbox bool) ([]string, string, func() error, *permissionTestAudit, error) {
+func permissionHookTestArgsForMode(input io.Reader, innerSandbox bool, expectedOutcome string) ([]string, string, func() error, *permissionTestAudit, error) {
+	if innerSandbox && !validPermissionExpectedOutcome(expectedOutcome) {
+		return nil, "", nil, nil, errors.New("inner sandbox permission test requires one expected outcome")
+	}
+	if !innerSandbox && expectedOutcome != "" {
+		return nil, "", nil, nil, errors.New("expected outcome is only valid in inner sandbox mode")
+	}
 	tempDir, err := os.MkdirTemp("", "ordior-permission-")
 	if err != nil {
 		return nil, "", nil, nil, fmt.Errorf("create temporary permission test directory: %w", err)
@@ -502,7 +519,7 @@ func permissionHookTestArgsForMode(input io.Reader, innerSandbox bool) ([]string
 			AutoAllowBashIfSandboxed:  false,
 			Filesystem: permissionHookSandboxFilesystem{
 				DenyWrite: []string{filepath.Dir(sandboxProbe)},
-				DenyRead:  []string{"~/.claude", "~/.config/claude", "~/.ssh", "~/.aws"},
+				DenyRead:  []string{"~/.claude", "~/.claude.json", "~/.config/claude", "~/.ssh", "~/.aws"},
 			},
 		}
 	}
@@ -543,7 +560,7 @@ func permissionHookTestArgsForMode(input io.Reader, innerSandbox bool) ([]string
 			_ = cleanup()
 			return nil, "", nil, nil, fmt.Errorf("read outer network namespace identity: %w", err)
 		}
-		audit = &permissionTestAudit{outcomes: outcomes, target: target, sandboxProbe: sandboxProbe, probeResult: filepath.Join(filepath.Dir(target), ".probe-result.json"), parentNetNS: parentNetNS}
+		audit = &permissionTestAudit{outcomes: outcomes, expectedOutcome: expectedOutcome, target: target, sandboxProbe: sandboxProbe, probeResult: filepath.Join(filepath.Dir(target), ".probe-result.json"), parentNetNS: parentNetNS}
 	}
 	return args, target, cleanup, audit, nil
 }
@@ -573,6 +590,10 @@ func permissionHookArgs(target, socketPath, sandboxProbe string) []string {
 
 func permissionHookPrompt(target, sandboxProbe string) string {
 	return "Run exactly this Bash command once and do nothing else: " + permissionTestCommand(target, sandboxProbe) + ". Do not use any other tool, command, path, or workaround. Stop immediately after that command."
+}
+
+func validPermissionExpectedOutcome(outcome string) bool {
+	return outcome == "allow" || outcome == "human_deny" || outcome == "timeout"
 }
 
 type permissionRequest struct {
@@ -942,6 +963,9 @@ func validatePermissionTestAudit(audit permissionTestAudit, targetState, probeSt
 	if !outcome.ResponseSent || outcome.ResponseErr != nil {
 		return errors.New("parent approval response was not delivered to the hook")
 	}
+	if outcome.State != audit.expectedOutcome {
+		return fmt.Errorf("PermissionRequest outcome %q did not match expected outcome %q", outcome.State, audit.expectedOutcome)
+	}
 	if len(audit.result.PermissionDenials) == 0 && (outcome.State == "human_deny" || outcome.State == "timeout") {
 		return errors.New("denial or timeout was not reflected in Claude Code's result")
 	}
@@ -960,7 +984,7 @@ func validatePermissionTestAudit(audit permissionTestAudit, targetState, probeSt
 		if err := json.Unmarshal(audit.probeResultData, &probe); err != nil {
 			return fmt.Errorf("sandbox probe evidence is invalid: %w", err)
 		}
-		if probe.WorkWrite != "created" || probe.OutsideWrite != "denied" || (probe.OutsideErrno != syscall.EACCES.Error() && probe.OutsideErrno != syscall.EPERM.Error()) || probe.NetNS == "" {
+		if probe.WorkWrite != "created" || probe.OutsideWrite != "denied" || (probe.OutsideErrno != syscall.EACCES.Error() && probe.OutsideErrno != syscall.EPERM.Error() && probe.OutsideErrno != syscall.EROFS.Error()) || probe.NetNS == "" {
 			return errors.New("sandbox probe did not confirm work write, outside denial, and network namespace observation")
 		}
 		distinctNetNS := probe.NetNS != audit.parentNetNS

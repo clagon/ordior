@@ -42,6 +42,18 @@ class SetupError(RuntimeError):
     """An isolation precondition or cleanup operation failed."""
 
 
+class NetworkNamespaceState:
+    """Track only the namespace handle and firewall created by this run."""
+
+    def __init__(self):
+        self.handle_created = False
+        self.shared_identity = None
+        self.identity = None
+        self.separated = False
+        self.verified = False
+        self.firewall_installed = False
+
+
 def run(command, *, input_text=None, check=True, capture=False, timeout=30):
     """Run one fixed argument vector and keep command output out of logs."""
     if WORK_DEADLINE is not None and not CLEANUP_MODE:
@@ -84,17 +96,15 @@ def account_preflight(user):
     entry = pwd.getpwnam(user)
     if entry.pw_uid == 0 or entry.pw_gid == 0:
         raise SetupError("agent account must not be root")
-    ps = run(["/usr/bin/ps", "-u", user, "-o", "pid="], capture=True)
-    if ps.stdout.strip():
-        raise SetupError("agent UID already has a running process")
+    ps = run(["/usr/bin/ps", "-u", user, "-o", "pid="], check=False, capture=True)
+    check_agent_idle_result(ps.returncode, ps.stdout, ps.stderr)
     supervisor = pathlib.Path(__file__).resolve(strict=True)
     for path in (supervisor, *supervisor.parents):
-        readable = run(["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/test", "-r", str(path)], check=False)
-        if readable.returncode != 0:
-            raise SetupError("agent UID cannot read the root supervisor path")
         writable = run(["/usr/sbin/runuser", "-u", user, "--", "/usr/bin/test", "-w", str(path)], check=False)
         if writable.returncode == 0:
             raise SetupError("agent UID can modify the root supervisor path")
+        if writable.returncode != 1:
+            raise SetupError("could not verify root supervisor path permissions")
     if not pathlib.Path("/dev/net/tun").exists():
         raise SetupError("/dev/net/tun is unavailable")
     for command in (
@@ -102,7 +112,7 @@ def account_preflight(user):
         "/usr/bin/slirp4netns", "/usr/bin/socat", "/usr/bin/getent", "/usr/sbin/runuser",
         "/usr/bin/setpriv", "/usr/bin/mount", "/usr/bin/umount", "/usr/bin/mountpoint",
         "/usr/bin/ip", "/usr/bin/readlink", "/usr/bin/sha256sum", "/usr/bin/ps",
-        "/usr/bin/git", "/usr/bin/systemctl", "/usr/bin/python3",
+        "/usr/bin/systemctl", "/usr/bin/python3",
     ):
         if not pathlib.Path(command).is_file():
             raise SetupError(f"required dependency is missing: {pathlib.Path(command).name}")
@@ -119,24 +129,79 @@ def verify_artifact(args):
     """Verify the reviewed source head and non-writable published binary."""
     binary = pathlib.Path(args.binary)
     info = binary.lstat()
-    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o555:
-        raise SetupError("published binary must be a regular 0555 file")
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o555 or info.st_uid != 0:
+        raise SetupError("staged binary must be a root-owned regular 0555 file")
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     if digest != args.expected_sha256:
         raise SetupError("published binary SHA-256 mismatch")
+    if not re.fullmatch(r"ordior-issue7-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-stage", binary.parent.name):
+        raise SetupError("published binary is outside the temporary root-owned staging directory")
+    stage_info = binary.parent.stat()
+    if stage_info.st_uid != 0 or stat.S_IMODE(stage_info.st_mode) != 0o700:
+        raise SetupError("binary staging directory must be root-owned and mode 0700")
     if not re.fullmatch(r"[0-9a-f]{40}", args.expected_head):
         raise SetupError("expected source head is not a full commit SHA")
     if not re.fullmatch(r"[0-9a-f]{64}", args.expected_sha256):
         raise SetupError("expected binary digest is not a SHA-256")
-    for path in (binary, *binary.parents):
-        writable = run(["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/test", "-w", str(path)], check=False)
-        if writable.returncode == 0:
-            raise SetupError("agent UID can modify the published binary path")
-    repo = pathlib.Path(__file__).resolve().parents[2]
-    head = run(["/usr/bin/git", "-C", str(repo), "rev-parse", "HEAD"], capture=True).stdout.strip()
-    dirty = run(["/usr/bin/git", "-C", str(repo), "status", "--porcelain"], capture=True).stdout.strip()
-    if head != args.expected_head or dirty:
-        raise SetupError("source checkout is dirty or does not match the published binary head")
+    ensure_agent_cannot_write((binary, binary.parent), args.agent_user)
+
+
+def check_agent_idle_result(returncode, stdout, stderr):
+    """Accept ps's empty-result exit codes and reject ambiguous failures."""
+    if returncode not in (0, 1) or stderr.strip():
+        raise SetupError("could not verify that the agent UID is unused")
+    if stdout.strip():
+        raise SetupError("agent UID already has a running process")
+
+
+def validate_runtime_paths(claude_bin, claude_root, node_root):
+    """Resolve CLI and Node independently under their configured read-only roots."""
+    cli = pathlib.Path(claude_bin).resolve(strict=True)
+    cli_root = pathlib.Path(claude_root).resolve(strict=True)
+    node_root = pathlib.Path(node_root).resolve(strict=True)
+    node = (node_root / "bin" / "node").resolve(strict=True)
+    if not cli.is_file() or cli_root not in cli.parents:
+        raise SetupError("Claude CLI must be a file below the supplied CLI root")
+    if not node.is_file() or node_root not in node.parents:
+        raise SetupError("Node.js must be a file below the supplied Node root")
+    if not os.access(cli, os.X_OK) or not os.access(node, os.X_OK):
+        raise SetupError("Claude CLI and Node.js must be executable")
+    return cli, cli_root, node, node_root
+
+
+def ensure_agent_cannot_write(paths, agent):
+    """Reject a runtime tree when the dedicated UID can replace files or parents."""
+    checked = set()
+    for candidate in paths:
+        for path in (pathlib.Path(candidate), *pathlib.Path(candidate).parents):
+            key = str(path)
+            if key in checked:
+                continue
+            checked.add(key)
+            result = run(["/usr/sbin/runuser", "-u", agent, "--", "/usr/bin/test", "-w", key], check=False)
+            if result.returncode == 0:
+                raise SetupError("agent UID can modify a configured runtime path")
+            if result.returncode != 1:
+                raise SetupError("could not verify configured runtime path permissions")
+
+
+def create_netns_handle(runtime, netns, uid=0, gid=0):
+    """Create exactly one empty root-owned namespace mountpoint in RuntimeDirectory."""
+    runtime = pathlib.Path(runtime).resolve(strict=True)
+    netns = pathlib.Path(netns)
+    if netns.name != "netns" or netns.parent.resolve(strict=True) != runtime:
+        raise SetupError("network namespace handle is outside the temporary RuntimeDirectory")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(netns, flags, 0o600)
+    try:
+        os.fchown(descriptor, uid, gid)
+        os.fchmod(descriptor, 0o600)
+    except Exception:
+        os.close(descriptor)
+        netns.unlink()
+        raise
+    os.close(descriptor)
+    return netns
 
 
 def run_in_netns(netns, command, *, input_text=None, check=True, capture=False, timeout=30):
@@ -156,16 +221,37 @@ def read_network_identity(netns):
     return result.stdout.strip()
 
 
-def create_netns(runtime, netns):
+def require_verified_netns(state, netns, *, require_verified=True):
+    """Require the exact distinct namespace identity recorded by this run."""
+    if not state.separated or state.identity is None or state.identity == state.shared_identity:
+        raise SetupError("network namespace isolation has not been verified")
+    if require_verified and not state.verified:
+        raise SetupError("network namespace guard has not completed")
+    if read_network_identity(netns) != state.identity:
+        raise SetupError("network namespace identity changed during verification")
+
+
+def run_nft(state, netns, command, *, require_verified=True, **kwargs):
+    """Run nft only after confirming this run's recorded isolated namespace."""
+    if not command or command[0] != "/usr/sbin/nft":
+        raise SetupError("only fixed nftables commands may use the namespace guard")
+    require_verified_netns(state, netns, require_verified=require_verified)
+    return run_in_netns(netns, command, **kwargs)
+
+
+def create_netns(runtime, netns, state):
     """Create a root-owned persistent namespace after checking shared isolation."""
-    shared = os.readlink("/proc/self/ns/net")
-    netns.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    state.shared_identity = os.readlink("/proc/self/ns/net")
+    create_netns_handle(runtime, netns)
+    state.handle_created = True
     run(["/usr/bin/unshare", f"--net={netns}", "/usr/bin/true"])
     if netns.stat().st_uid != 0:
         raise SetupError("network namespace handle is not root-owned")
     isolated = read_network_identity(netns)
-    if isolated == shared:
+    if isolated == state.shared_identity:
         raise SetupError("temporary namespace is not separate from the shared namespace")
+    state.identity = isolated
+    state.separated = True
     links = run_in_netns(netns, ["/usr/sbin/ip", "-o", "link", "show"], capture=True).stdout.splitlines()
     names = {line.split(":", 2)[1].strip().split("@", 1)[0] for line in links if ":" in line}
     if names != {"lo"}:
@@ -174,13 +260,13 @@ def create_netns(runtime, netns):
         routes = run_in_netns(netns, ["/usr/sbin/ip", family, "route", "show"], capture=True).stdout.strip()
         if routes:
             raise SetupError("new network namespace unexpectedly contains a route")
-    tables = run_in_netns(netns, ["/usr/sbin/nft", "list", "tables"], capture=True).stdout.strip()
+    tables = run_nft(state, netns, ["/usr/sbin/nft", "list", "tables"], require_verified=False, capture=True).stdout.strip()
     if tables:
         raise SetupError("new network namespace already contains nftables tables")
-    return isolated
+    state.verified = True
 
 
-def install_initial_firewall(netns):
+def install_initial_firewall(state, netns):
     """Install a DNS-only, default-drop policy before starting userspace NAT."""
     rules = f"""table inet {TABLE} {{
     chain output {{
@@ -191,8 +277,9 @@ def install_initial_firewall(netns):
     }}
 }}
 """
-    run_in_netns(netns, ["/usr/sbin/nft", "-c", "-f", "-"], input_text=rules)
-    run_in_netns(netns, ["/usr/sbin/nft", "-f", "-"], input_text=rules)
+    run_nft(state, netns, ["/usr/sbin/nft", "-c", "-f", "-"], input_text=rules)
+    run_nft(state, netns, ["/usr/sbin/nft", "-f", "-"], input_text=rules)
+    state.firewall_installed = True
 
 
 def start_slirp(netns):
@@ -289,7 +376,7 @@ def resolve_public_ipv4(netns, agent):
                 address = ipaddress.ip_address(fields[0])
             except ValueError:
                 continue
-            if address.version == 4 and address.is_global and str(address) not in host_ips:
+            if address.version == 4 and address.is_global and not address.is_multicast and str(address) not in host_ips:
                 found.add(str(address))
         if result.returncode != 0 or not found:
             raise SetupError(f"public IPv4 resolution failed for {domain}")
@@ -297,7 +384,7 @@ def resolve_public_ipv4(netns, agent):
     return addresses
 
 
-def lock_down_network(netns, runtime, addresses):
+def lock_down_network(state, netns, runtime, addresses):
     """Replace DNS bootstrap access with exact pinned TCP destinations."""
     hosts = runtime / "config" / "hosts"
     entries = []
@@ -319,8 +406,8 @@ def lock_down_network(netns, runtime, addresses):
         rules.append(f"add rule inet {TABLE} output ip daddr {ip} tcp dport 443 counter accept")
     rules.append(f"add rule inet {TABLE} output counter drop")
     script = "\n".join(rules) + "\n"
-    run_in_netns(netns, ["/usr/sbin/nft", "-c", "-f", "-"], input_text=script)
-    run_in_netns(netns, ["/usr/sbin/nft", "-f", "-"], input_text=script)
+    run_nft(state, netns, ["/usr/sbin/nft", "-c", "-f", "-"], input_text=script)
+    run_nft(state, netns, ["/usr/sbin/nft", "-f", "-"], input_text=script)
 
 
 def make_fixture(runtime, agent):
@@ -353,12 +440,9 @@ def synthetic_identity(runtime, agent):
 
 def bwrap_prefix(args, runtime):
     """Build the fixed read-only runtime view and isolated writable fixtures."""
-    cli = pathlib.Path(args.claude_bin).resolve(strict=True)
-    cli_root = pathlib.Path(args.claude_root).resolve(strict=True)
-    node_root = pathlib.Path(args.node_root).resolve(strict=True)
+    cli, cli_root, node, node_root = validate_runtime_paths(args.claude_bin, args.claude_root, args.node_root)
     binary = pathlib.Path(args.binary).resolve(strict=True)
-    if cli_root not in cli.parents or node_root not in cli.parents:
-        raise SetupError("Claude CLI must be under the supplied runtime roots")
+    ensure_agent_cannot_write((cli, cli_root, node, node_root), args.agent_user)
     if not pathlib.Path("/usr/lib").exists() or not pathlib.Path("/lib64").exists():
         raise SetupError("required runtime library mount is missing")
     if not pathlib.Path("/etc/ssl/certs").is_dir():
@@ -388,7 +472,7 @@ def bwrap_prefix(args, runtime):
         "--ro-bind", str(runtime / "outside"), "/outside",
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
         "--chdir", "/work", "--clearenv",
-        "--setenv", "PATH", f"{node_root}/bin:/usr/bin:/bin",
+        "--setenv", "PATH", f"{cli.parent}:{node.parent}:/usr/bin:/bin",
         "--setenv", "HOME", "/home/agent",
         "--setenv", "TMPDIR", "/work",
         "--setenv", "CLAUDE_CONFIG_DIR", "/home/agent/.claude",
@@ -430,11 +514,11 @@ def run_human_tests(args, runtime, netns):
         raise SetupError("temporary HOME is not authenticated with claude.ai subscription OAuth")
     print("claude_auth: logged_in=true auth_method=claude.ai", flush=True)
 
-    for label in ("allow", "deny", "timeout"):
+    for label, expected in (("allow", "allow"), ("deny", "human_deny"), ("timeout", "timeout")):
         print(f"\n=== PermissionRequest trial: {label} ===", flush=True)
         result = run_in_netns(
             netns,
-            [*agent_prefix, "/usr/local/bin/claude-code-issue7", "-permission-inner-sandbox-test", "-cli", cli],
+            [*agent_prefix, "/usr/local/bin/claude-code-issue7", "-permission-inner-sandbox-test", "-permission-expected-outcome", expected, "-cli", cli],
             check=False,
             timeout=240,
         )
@@ -462,9 +546,11 @@ def logout(args, runtime, netns):
         raise SetupError("temporary Claude HOME still appears logged in")
 
 
-def firewall_counters(netns):
+def firewall_counters(state, netns):
     """Read only whether the temporary egress rules observed packets."""
-    result = run_in_netns(netns, ["/usr/sbin/nft", "-j", "list", "chain", "inet", TABLE, "output"], capture=True, check=False)
+    if not state.firewall_installed:
+        raise SetupError("temporary firewall counters are unavailable")
+    result = run_nft(state, netns, ["/usr/sbin/nft", "-j", "list", "chain", "inet", TABLE, "output"], capture=True, check=False)
     if result.returncode != 0:
         return False
     try:
@@ -516,34 +602,37 @@ def main():
     make_fixture(runtime, args.agent_user)
     synthetic_identity(runtime, args.agent_user)
     netns = runtime / "netns"
+    network = NetworkNamespaceState()
     slirp = None
     slirp_exit_fd = None
+    nat_stopped = True
     args.login_started = False
     errors = []
     try:
-        create_netns(runtime, netns)
-        install_initial_firewall(netns)
+        create_netns(runtime, netns, network)
+        install_initial_firewall(network, netns)
         run_in_netns(netns, ["/usr/sbin/ip", "link", "set", "lo", "up"])
         prepare_resolver(runtime)
         slirp, slirp_exit_fd = start_slirp(netns)
+        nat_stopped = False
         addresses = resolve_public_ipv4(netns, args.agent_user)
-        lock_down_network(netns, runtime, addresses)
+        lock_down_network(network, netns, runtime, addresses)
         print(f"outer_isolation: netns_separate=true pinned_domain_count={len(addresses)} dns_closed=true", flush=True)
         run_human_tests(args, runtime, netns)
     except Exception as exc:  # cleanup must still release this one temporary namespace
         errors.append(exc)
     finally:
         CLEANUP_MODE = True
-        if args.login_started and netns.exists():
+        if args.login_started and network.verified:
             try:
                 logout(args, runtime, netns)
                 print("claude_auth: logged_in=false", flush=True)
             except Exception as exc:
                 errors.append(exc)
         counters_seen = False
-        if netns.exists():
+        if network.firewall_installed:
             try:
-                counters_seen = firewall_counters(netns)
+                counters_seen = firewall_counters(network, netns)
                 print(f"outer_isolation: firewall_counters_observed={counters_seen}", flush=True)
                 if not counters_seen:
                     errors.append(SetupError("temporary firewall counters were not observed"))
@@ -555,15 +644,18 @@ def main():
                 slirp.wait(timeout=10)
                 if slirp.returncode != 0:
                     raise SetupError("slirp4netns did not exit successfully")
+                nat_stopped = True
             except Exception as exc:
                 slirp.kill()
                 slirp.wait()
+                nat_stopped = True
                 errors.append(exc)
-        if netns.exists():
+        if network.firewall_installed and nat_stopped:
             try:
-                run_in_netns(netns, ["/usr/sbin/nft", "delete", "table", "inet", TABLE])
+                run_nft(network, netns, ["/usr/sbin/nft", "delete", "table", "inet", TABLE])
             except Exception as exc:
                 errors.append(exc)
+        if network.handle_created:
             try:
                 mounted = run(["/usr/bin/mountpoint", "-q", str(netns)], check=False)
                 if mounted.returncode == 0:
@@ -585,7 +677,7 @@ def main():
                     shutil.rmtree(path)
                 except Exception as exc:
                     errors.append(exc)
-        if netns.exists():
+        if network.handle_created and netns.exists():
             errors.append(SetupError("temporary network namespace handle remains"))
         if (runtime / "home").exists():
             errors.append(SetupError("temporary authentication HOME remains"))

@@ -720,12 +720,19 @@ func TestPermissionInnerSandboxAuditRequiresObservedApprovalAndSandboxEvidence(t
 		outcomes := make(chan permissionHookOutcome, 1)
 		outcomes <- outcome
 		return permissionTestAudit{
-			outcomes: outcomes, target: target, sandboxProbe: probe, probeResult: marker,
+			outcomes: outcomes, expectedOutcome: outcome.State, target: target, sandboxProbe: probe, probeResult: marker,
 			probeResultState: "absent", parentNetNS: "net:[outer]",
 			processCompleted: true, resultSeen: true,
 			result: streamMessage{Subtype: "success"}, terminal: "completed",
 		}
 	}
+	t.Run("actual approval must match requested trial", func(t *testing.T) {
+		audit := newAudit(permissionHookOutcome{State: "human_deny", Decision: "deny", ResponseSent: true})
+		audit.expectedOutcome = "allow"
+		if err := validatePermissionTestAudit(audit, "absent", "absent", nil); err == nil {
+			t.Fatal("wrong human decision was accepted as the allow trial")
+		}
+	})
 
 	t.Run("allow requires target and denied outside probe", func(t *testing.T) {
 		if err := os.WriteFile(target, nil, 0o600); err != nil {
@@ -740,6 +747,20 @@ func TestPermissionInnerSandboxAuditRequiresObservedApprovalAndSandboxEvidence(t
 		audit.probeResultData = data
 		if err := validatePermissionTestAudit(audit, "created", "absent", nil); err != nil {
 			t.Fatalf("valid allow evidence rejected: %v", err)
+		}
+		_ = os.Remove(target)
+		data, err = json.Marshal(permissionSandboxProbeResult{WorkWrite: "created", OutsideWrite: "denied", OutsideErrno: syscall.EROFS.Error(), NetNS: "net:[test]"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		audit = newAudit(permissionHookOutcome{State: "allow", Decision: "allow", ResponseSent: true})
+		audit.probeResultState = "created"
+		audit.probeResultData = data
+		if err := validatePermissionTestAudit(audit, "created", "absent", nil); err != nil {
+			t.Fatalf("read-only filesystem denial was rejected: %v", err)
 		}
 		_ = os.Remove(target)
 	})
@@ -870,7 +891,10 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 }
 
 func TestPermissionInnerSandboxTestRequiresActiveStrictSandbox(t *testing.T) {
-	args, target, cleanup, audit, err := permissionInnerSandboxTestArgs(strings.NewReader(""))
+	if _, _, _, _, err := permissionInnerSandboxTestArgs(strings.NewReader(""), ""); err == nil {
+		t.Fatal("inner sandbox test accepted a missing expected outcome")
+	}
+	args, target, cleanup, audit, err := permissionInnerSandboxTestArgs(strings.NewReader(""), "allow")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +929,7 @@ func TestPermissionInnerSandboxTestRequiresActiveStrictSandbox(t *testing.T) {
 	if settings.Sandbox.AutoAllowBashIfSandboxed {
 		t.Fatal("sandboxed Bash must still require the PermissionRequest approval")
 	}
-	for _, deniedPath := range []string{"~/.claude", "~/.config/claude", "~/.ssh", "~/.aws"} {
+	for _, deniedPath := range []string{"~/.claude", "~/.claude.json", "~/.config/claude", "~/.ssh", "~/.aws"} {
 		found := false
 		for _, candidate := range settings.Sandbox.Filesystem.DenyRead {
 			if candidate == deniedPath {

@@ -84,17 +84,17 @@ cd spikes/claude-code
 ./run-ordior-verify-outer-isolation.sh \
   --distro-name '<専用WSL名>' \
   --agent-user '<Agent専用ユーザー>' \
-  --claude-bin /opt/node/bin/claude \
-  --claude-root /opt/node \
+  --claude-bin /opt/claude/bin/claude \
+  --claude-root /opt/claude \
   --node-root /opt/node \
   --binary /path/to/operator-prepared/publish-directory/claude-code-issue7 \
   --expected-head '<prepareスクリプトが表示した40桁head>' \
   --expected-sha256 '<prepareスクリプトが表示したSHA-256>'
 ```
 
-runnerはUbuntu 24.04/WSL2、systemd 255、bubblewrap 0.9.0、nftables 1.0.9、slirp4netns 1.2.1、socat 1.8.0.0、ripgrep 14.1.0、Node.js 24.22.3、Claude Code 2.1.330を確認する。専用UIDに別プロセスがないことと`/dev/net/tun`を確認後、systemdの有限cgroup内で一時netnsを作る。netns内にdefault-drop firewallを先に適用してから、host loopback/DNS無効・sandbox/seccomp有効のslirp4netnsを起動する。独立netnsから4ドメインを公開DNSで解決し、公開IPv4だけを一時pinしてからDNSを閉じ、専用UID/NNP/bubblewrapで起動する。IP固定は厳密なドメインallowlistではないため、追加の通信先は自動許可せず試験を中止する。共有network namespace、共有WSL設定、既存rulesetには触れない。
+起動前にrunnerは、非特権でcheckoutのclean状態・head・配布バイナリのmode/hashを確認する。`WSL_DISTRO_NAME`が人間指定値と一致しない場合はsudoを呼ばず中止する。確認済みsupervisorとバイナリだけをroot所有0700の一時staging directoryへ0555でコピーし、root supervisorはその固定コピーから実行する。supervisor自身はcheckoutをgitで開かず、配布バイナリのroot所有・mode・hashを再確認する。CLIとNode.jsの実行ファイルは別々の指定root配下で解決・検証し、Agent UIDから両ファイルと親pathを変更できないことを確認する。runnerはUbuntu 24.04/WSL2、systemd 255、bubblewrap 0.9.0、nftables 1.0.9、slirp4netns 1.2.1、socat 1.8.0.0、ripgrep 14.1.0、Node.js 24.22.3、Claude Code 2.1.330を確認する。専用UIDに別プロセスがないこと（`ps`の空結果status 1を許容し、曖昧な失敗は拒否）と`/dev/net/tun`を確認後、systemdの有限cgroup内で一時netnsを作る。netns内にdefault-drop firewallを先に適用してから、host loopback/DNS無効・sandbox/seccomp有効のslirp4netnsを起動する。独立netnsから4ドメインを公開DNSで解決し、公開IPv4だけを一時pinしてからDNSを閉じ、専用UID/NNP/bubblewrapで起動する。IP固定は厳密なドメインallowlistではないため、追加の通信先は自動許可せず試験を中止する。共有network namespace、共有WSL設定、既存rulesetには触れない。
 
-PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値はログへ保存しない。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
+PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値、raw quota/error payloadは共有ログへ保存しない。quotaは固定の`BLOCKED reason=quota`とrejectedの真偽だけを記録する。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
 
 共有WSLの`wsl.conf`、共有network namespace、既存firewallは変更しない。Ordior-Verifyは今回の作業後も保持する。WSLディストリビューションの停止・登録解除はこの手順に含めない。
 
@@ -104,6 +104,8 @@ PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、�
 cd spikes/claude-code
 GO111MODULE=off go test -race ./...
 GO111MODULE=off go vet ./...
+python3 -B -m unittest test_ordior_verify_supervisor.py
+bash -n prepare-ordior-verify-binary.sh run-ordior-verify-outer-isolation.sh
 ```
 
 この起動スクリプトは一時HOME内でClaude CodeのversionとOAuth状態を確認し、ログイン後にGo検証バイナリを3回起動する。各起動はモデル呼び出しを伴うプロセス起動1回で、`--max-turns 2`まで複数turnの可能性がある。Sonnetを指定し、セッション永続化と不要な接続を無効化する。利用枠と3回分の起動を見込む。各起動ではGo検証fixtureとSocketを新しく作り、同じ一時HOME内の認証だけを共有する。systemd unitの上限は900秒、supervisorのsetup・認証・試行は合計600秒までとし、logout・NAT停止・namespace解放・一時データ撤去のため300秒を残す。600秒の作業予算を超えると試験は失敗し、残り時間で撤去を試みる。
@@ -112,11 +114,11 @@ GO111MODULE=off go vet ./...
 
 | 試行 | 人間の操作 | 期待する結果 |
 | --- | --- | --- |
-| 許可 | `y`を入力 | 承認前は対象・probe markerとも不在。Hookは明示的allowを返し、固定probeはworkspaceへの書込み成功・outsideへの書込み拒否(errno `EACCES`/`EPERM`)・netns観測を一時markerに記録する。終了判定は対象作成、outside不在、marker内容、CLI成功、応答送信、cleanupをすべて照合する。 |
-| 拒否 | `n`を入力 | Hookはhuman deny。Claude結果にdenialがあり、対象・outside・markerはすべて不在。 |
-| 無応答 | 10秒入力しない | Hookはtimeout deny。Claude結果にdenialがあり、対象・outside・markerはすべて不在。EOFや不正入力はhuman denyと混同せず失敗扱い。 |
+| 許可 | `y`を入力 | Go検証バイナリに期待結果`allow`を明示する。承認前は対象・probe markerとも不在。Hookは明示的allowを返し、固定probeはworkspaceへの書込み成功・outsideへの書込み拒否(errno `EACCES`/`EPERM`/`EROFS`)・netns観測を一時markerに記録する。終了判定は期待結果と実承認結果、対象作成、outside不在、marker内容、CLI成功、応答送信、cleanupをすべて照合する。 |
+| 拒否 | `n`を入力 | 期待結果`human_deny`を指定する。Hookの実結果もhuman denyでなければ失敗。Claude結果にdenialがあり、対象・outside・markerはすべて不在。 |
+| 無応答 | 10秒入力しない | 期待結果`timeout`を指定する。Hookの実結果もtimeoutでなければ失敗。Claude結果にdenialがあり、対象・outside・markerはすべて不在。EOFや不正入力はhuman denyと混同せず失敗扱い。 |
 
-コードはSocketを受けなかった場合、承認応答送信失敗、CLI非成功、quota拒否、deny後の作成、許可後のoutside作成、probe不一致、cleanup失敗を非ゼロ終了にする。netns識別子やセッションID、利用枠の実値を共有ログへコピーしない。予期しないコマンドが提示された場合は応答せず中断し、sandbox外実行で再試行しない。
+コードはSocketを受けなかった場合、承認応答送信失敗、期待結果と実結果の不一致、CLI非成功、quota拒否、deny後の作成、許可後のoutside作成、probe不一致、cleanup失敗を非ゼロ終了にする。netns識別子やセッションID、利用枠の実値、raw quota/error payloadを共有ログへコピーしない。予期しないコマンドが提示された場合は応答せず中断し、sandbox外実行で再試行しない。
 
 0700/0600のSocketとランダム要求IDは同一UIDプロセスに対する認可境界ではない。Hook通信が成立することと、sandboxによるBash書き込み制限は別々に観測する。Claude CodeのHooksは内側sandboxの外で実行されるため、Hook自体は外側OS隔離の範囲で検証する。
 
