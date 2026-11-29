@@ -7,7 +7,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest import mock
 
 
@@ -34,6 +34,105 @@ class VersionMatchTest(unittest.TestCase):
 
 class StartupPreflightTest(unittest.TestCase):
     """Cover auth-free startup guards before privileged integration work."""
+
+    def test_runtime_setup_phase_failures_are_labeled_and_stop_later_actions(self):
+        phases = (
+            ("artifact_verification", "verify_artifact"),
+            ("agent_account_preflight", "account_preflight"),
+            ("runtime_paths_preflight", "verify_runtime_paths"),
+            ("fixture_initialization", "make_fixture"),
+            ("probe_publication", "publish_runtime_binary"),
+            ("identity_initialization", "synthetic_identity"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            cli = root / "claude"
+            cli.touch()
+            claude_root = root / "claude-root"
+            claude_root.mkdir()
+            node_root = root / "node-root"
+            node_root.mkdir()
+            args = mock.Mock(
+                agent_user="agent",
+                binary=root / "probe",
+                claude_bin=cli,
+                claude_root=claude_root,
+                node_root=node_root,
+            )
+
+            for failed_index, (label, _) in enumerate(phases):
+                with self.subTest(phase=label), ExitStack() as stack:
+                    actions = {
+                        name: stack.enter_context(mock.patch.object(supervisor, name))
+                        for _, name in phases
+                    }
+                    actions["account_preflight"].return_value = object()
+                    actions[phases[failed_index][1]].side_effect = supervisor.SetupError("private detail")
+                    stdout = io.StringIO()
+                    stderr = io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        with self.assertRaises(supervisor.SetupError):
+                            supervisor.prepare_runtime(args, root / "runtime")
+
+                    self.assertIn(f"phase={label} status=started", stdout.getvalue())
+                    self.assertIn(f"phase={label} status=failed error=SetupError", stderr.getvalue())
+                    self.assertNotIn("private detail", stdout.getvalue() + stderr.getvalue())
+                    for _, name in phases[: failed_index + 1]:
+                        actions[name].assert_called_once()
+                    for _, name in phases[failed_index + 1 :]:
+                        actions[name].assert_not_called()
+
+    def test_network_setup_phase_failures_propagate_without_later_actions(self):
+        phases = (
+            ("network_namespace_setup", "create_netns"),
+            ("initial_firewall", "install_initial_firewall"),
+            ("loopback_setup", "run_in_netns"),
+            ("resolver_preparation", "prepare_resolver"),
+            ("nat_start", "start_nat"),
+            ("dns_resolution", "resolve_public_ipv4"),
+            ("egress_policy", "lock_down_network"),
+        )
+        for failed_index, (label, _) in enumerate(phases):
+            with self.subTest(phase=label), ExitStack() as stack:
+                actions = {
+                    name: stack.enter_context(mock.patch.object(supervisor, name))
+                    for _, name in phases
+                    if name != "start_nat"
+                }
+                actions["resolve_public_ipv4"].return_value = {"example.test": ["192.0.2.1"]}
+                start_nat = mock.Mock()
+                if label == "nat_start":
+                    start_nat.side_effect = supervisor.SetupError("private detail")
+                actions["start_nat"] = start_nat
+                if label != "nat_start":
+                    actions[phases[failed_index][1]].side_effect = supervisor.SetupError("private detail")
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                cleanup = mock.Mock()
+                errors = []
+
+                def run_network_setup():
+                    supervisor.prepare_network(
+                        pathlib.Path("/run/fixed-runtime"),
+                        pathlib.Path("/run/fixed-netns"),
+                        object(),
+                        "agent",
+                        start_nat,
+                    )
+
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    supervisor.run_with_cleanup(run_network_setup, cleanup, errors)
+
+                self.assertIn(f"phase={label} status=started", stdout.getvalue())
+                self.assertIn(f"phase={label} status=failed error=SetupError", stderr.getvalue())
+                self.assertNotIn("private detail", stdout.getvalue() + stderr.getvalue())
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], supervisor.SetupError)
+                cleanup.assert_called_once_with()
+                for _, name in phases[: failed_index + 1]:
+                    actions[name].assert_called_once()
+                for _, name in phases[failed_index + 1 :]:
+                    actions[name].assert_not_called()
 
     def test_reported_phase_emits_fixed_status_without_exception_details(self):
         output = io.StringIO()

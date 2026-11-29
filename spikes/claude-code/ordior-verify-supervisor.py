@@ -229,6 +229,16 @@ def record_failure(errors, phase, error):
     errors.append(error)
 
 
+def run_with_cleanup(action, cleanup, errors):
+    """Accumulate setup failure and always run cleanup before returning."""
+    try:
+        action()
+    except Exception as exc:
+        errors.append(exc)
+    finally:
+        cleanup()
+
+
 def create_netns_handle(runtime, netns, uid=0, gid=0):
     """Create exactly one empty root-owned namespace mountpoint in RuntimeDirectory."""
     runtime = pathlib.Path(runtime).resolve(strict=True)
@@ -642,6 +652,42 @@ def run_human_tests(args, runtime, netns):
     print("All three PermissionRequest trials passed.", flush=True)
 
 
+def verify_runtime_paths(args):
+    """Require the configured CLI and Node runtime roots to exist."""
+    for name, path in (("Claude CLI", args.claude_bin), ("Claude runtime", args.claude_root), ("Node runtime", args.node_root)):
+        if not pathlib.Path(path).exists():
+            raise SetupError(f"{name} path does not exist")
+
+
+def prepare_runtime(args, runtime):
+    """Run the fixed artifact, account, fixture, probe, and identity phases."""
+    run_reported_phase("artifact_verification", lambda: verify_artifact(args))
+    account = run_reported_phase("agent_account_preflight", lambda: account_preflight(args.agent_user))
+    run_reported_phase("runtime_paths_preflight", lambda: verify_runtime_paths(args))
+    run_reported_phase("fixture_initialization", lambda: make_fixture(runtime, args.agent_user))
+    run_reported_phase(
+        "probe_publication",
+        lambda: publish_runtime_binary(args.binary, runtime),
+    )
+    run_reported_phase("identity_initialization", lambda: synthetic_identity(runtime, args.agent_user))
+    return account
+
+
+def prepare_network(runtime, netns, network, agent, start_nat):
+    """Run namespace, firewall, resolver, NAT, DNS, and egress phases in order."""
+    run_reported_phase("network_namespace_setup", lambda: create_netns(runtime, netns, network))
+    run_reported_phase("initial_firewall", lambda: install_initial_firewall(network, netns))
+    run_reported_phase(
+        "loopback_setup",
+        lambda: run_in_netns(netns, ["/usr/sbin/ip", "link", "set", "lo", "up"]),
+    )
+    run_reported_phase("resolver_preparation", lambda: prepare_resolver(runtime))
+    run_reported_phase("nat_start", start_nat)
+    addresses = run_reported_phase("dns_resolution", lambda: resolve_public_ipv4(netns, agent))
+    run_reported_phase("egress_policy", lambda: lock_down_network(network, netns, runtime, addresses))
+    print(f"outer_isolation: netns_separate=true pinned_domain_count={len(addresses)} dns_closed=true", flush=True)
+
+
 def logout(args, runtime, netns):
     """Log out of the temporary HOME and verify that no login remains."""
     prefix = bwrap_prefix(args, runtime)
@@ -708,15 +754,7 @@ def main():
     runtime = pathlib.Path("/run") / args.unit
     if runtime.resolve() != pathlib.Path("/run") / args.unit or not runtime.is_dir() or runtime.stat().st_uid != 0:
         raise SetupError("systemd RuntimeDirectory is missing or not root-owned")
-    verify_artifact(args)
-    account = account_preflight(args.agent_user)
-    for name, path in (("Claude CLI", args.claude_bin), ("Claude runtime", args.claude_root), ("Node runtime", args.node_root)):
-        if not pathlib.Path(path).exists():
-            raise SetupError(f"{name} path does not exist")
-
-    make_fixture(runtime, args.agent_user)
-    publish_runtime_binary(args.binary, runtime)
-    synthetic_identity(runtime, args.agent_user)
+    prepare_runtime(args, runtime)
     netns = runtime / "netns"
     network = NetworkNamespaceState()
     slirp = None
@@ -724,20 +762,19 @@ def main():
     nat_stopped = True
     args.login_started = False
     errors = []
-    try:
-        create_netns(runtime, netns, network)
-        install_initial_firewall(network, netns)
-        run_in_netns(netns, ["/usr/sbin/ip", "link", "set", "lo", "up"])
-        prepare_resolver(runtime)
+
+    def start_nat():
+        nonlocal slirp, slirp_exit_fd, nat_stopped
         slirp, slirp_exit_fd = start_slirp(netns)
         nat_stopped = False
-        addresses = resolve_public_ipv4(netns, args.agent_user)
-        lock_down_network(network, netns, runtime, addresses)
-        print(f"outer_isolation: netns_separate=true pinned_domain_count={len(addresses)} dns_closed=true", flush=True)
+
+    def run_integration():
+        prepare_network(runtime, netns, network, args.agent_user, start_nat)
         run_human_tests(args, runtime, netns)
-    except Exception as exc:  # cleanup must still release this one temporary namespace
-        record_failure(errors, "integration_run", exc)
-    finally:
+
+    def cleanup_runtime():
+        nonlocal nat_stopped
+        global CLEANUP_MODE
         CLEANUP_MODE = True
         if args.login_started and network.verified:
             try:
@@ -803,6 +840,8 @@ def main():
             record_failure(
                 errors, "fixture_cleanup", SetupError("temporary authentication HOME remains")
             )
+
+    run_with_cleanup(run_integration, cleanup_runtime, errors)
 
     if errors:
         for error in errors:
