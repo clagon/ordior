@@ -64,9 +64,38 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 
 ### 外側OS隔離とClaude Code内部sandboxの統合検証
 
-Issue #7の統合試験用に`-permission-inner-sandbox-test`を追加した。既存の`-permission-hook-test`は従来のHook単体試験として残す。この新モードはClaude Codeの一時設定で`sandbox.enabled=true`、`sandbox.failIfUnavailable=true`、`sandbox.allowUnsandboxedCommands=false`、`sandbox.enableWeakerNestedSandbox=false`を指定する。内側sandboxが利用できないときはClaude Codeを起動失敗させ、sandbox外への再実行や弱いnested sandboxへの切替は行わない。sandboxが実際に有効かどうかは、承認後に外側OS隔離が許可した一時領域内の拒否対象へBashから書き込めないことで確認する。
+Issue #7の統合試験用に`-permission-inner-sandbox-test`を追加した。既存の`-permission-hook-test`は従来のHook単体試験として残す。この新モードはClaude Codeの一時設定で`sandbox.enabled=true`、`sandbox.failIfUnavailable=true`、`sandbox.allowUnsandboxedCommands=false`、`sandbox.enableWeakerNestedSandbox=false`、`sandbox.autoAllowBashIfSandboxed=false`を指定する。内側sandboxが利用できないときはClaude Codeを起動失敗させ、sandbox外への再実行や弱いnested sandboxへの切替は行わない。
 
-このモードは0700の一時rootの下に`workspace/`と`sandbox denyWrite`対象の`outside/`を作り、Go親プロセスから`outside/outer-control.txt`を作成・削除する。親プロセスの陽性対照が成立しなければClaude Codeを起動しない。したがって外側OS隔離はこの一時rootとその2つのfixture領域を試験中だけ書き込み可能にし、それ以外のホスト領域を引き続き隔離する構成にする。Claude Codeの作業ディレクトリは`workspace/`で、内側sandboxは`outside/`を拒否する。Hookと親のSocket通信はClaude Code内側sandboxの外で行われるが、外側OS隔離内に留まる。
+このモードは0700の一時rootの下に`workspace/`と`sandbox denyWrite`対象の`outside/`を作り、Go親プロセスから`outside/outer-control.txt`を作成・削除する。親プロセスの陽性対照が成立しなければClaude Codeを起動しない。外側OS隔離はこの一時rootだけを一時書込み可能にし、それ以外のホスト領域を引き続き隔離する必要がある。Claude Codeの作業ディレクトリは`workspace/`で、内側sandboxは`outside/`を拒否する。Hookと親のSocket通信はClaude Code内側sandboxの外で行われるが、外側OS隔離内に留まる。
+
+#### 外側隔離用バイナリの準備
+
+次のスクリプトは非特権で現在のcheckoutをビルドし、既に用意された公開先へ0555のバイナリを置き、headとSHA-256を表示する。Go 1.22.2を使い、公開先は外側隔離内でread-only mountする場所を人間が用意する。
+
+```sh
+cd spikes/claude-code
+./prepare-ordior-verify-binary.sh /path/to/operator-prepared/publish-directory
+```
+
+続いて、実際のディストリビューション名、Agent専用ユーザー、Claude CLI/Node配置とスクリプト出力のhead・SHA-256を引数に渡し、人間がスクリプトを起動する。`sudo systemd-run`が一時unitを作る。人間以外がこのスクリプトや任意のroot commandを呼べるsudoers設定・恒久特権サービスは作らない。
+
+```sh
+./run-ordior-verify-outer-isolation.sh \
+  --distro-name '<専用WSL名>' \
+  --agent-user '<Agent専用ユーザー>' \
+  --claude-bin /opt/node/bin/claude \
+  --claude-root /opt/node \
+  --node-root /opt/node \
+  --binary /path/to/operator-prepared/publish-directory/claude-code-issue7 \
+  --expected-head '<prepareスクリプトが表示した40桁head>' \
+  --expected-sha256 '<prepareスクリプトが表示したSHA-256>'
+```
+
+runnerはUbuntu 24.04/WSL2、systemd 255、bubblewrap 0.9.0、nftables 1.0.9、slirp4netns 1.2.1、socat 1.8.0.0、ripgrep 14.1.0、Node.js 24.22.3、Claude Code 2.1.330を確認する。専用UIDに別プロセスがないことと`/dev/net/tun`を確認後、systemdの有限cgroup内で一時netnsを作る。netns内にdefault-drop firewallを先に適用してから、host loopback/DNS無効・sandbox/seccomp有効のslirp4netnsを起動する。独立netnsから4ドメインを公開DNSで解決し、公開IPv4だけを一時pinしてからDNSを閉じ、専用UID/NNP/bubblewrapで起動する。IP固定は厳密なドメインallowlistではないため、追加の通信先は自動許可せず試験を中止する。共有network namespace、共有WSL設定、既存rulesetには触れない。
+
+PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値はログへ保存しない。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
+
+共有WSLの`wsl.conf`、共有network namespace、既存firewallは変更しない。Ordior-Verifyは今回の作業後も保持する。WSLディストリビューションの停止・登録解除はこの手順に含めない。
 
 まず人間が選定した専用WSL2環境で、認証を使わないテストを実行する。
 
@@ -76,42 +105,21 @@ GO111MODULE=off go test -race ./...
 GO111MODULE=off go vet ./...
 ```
 
-次の実地試験は人間が専用WSL2環境で行う。CLIのバージョンとログイン状態はその環境内で確認し、出力を保存・共有しない。各起動はClaude Codeのモデル呼び出しを1回発生させるため、必要な利用枠と3回分の実行を見込む。
+この起動スクリプトは一時HOME内でClaude CodeのversionとOAuth状態を確認し、ログイン後にGo検証バイナリを3回起動する。各起動はモデル呼び出しを伴うプロセス起動1回で、`--max-turns 2`まで複数turnの可能性がある。Sonnetを指定し、セッション永続化と不要な接続を無効化する。利用枠と3回分の起動を見込む。各起動ではGo検証fixtureとSocketを新しく作り、同じ一時HOME内の認証だけを共有する。
 
-```sh
-claude --version
-claude auth status
-GO111MODULE=off go run . -permission-inner-sandbox-test -cli claude
-```
-
-コマンドを3回、独立した一時環境で実行し、親プロセスに表示される固定コマンドだけに次の応答をする。
+各起動で親プロセスに表示される固定要求だけに応答する。
 
 | 試行 | 人間の操作 | 期待する結果 |
 | --- | --- | --- |
-| 許可 | `y`を入力 | 承認前は両ファイル不在。Hookは同じUnix Socket接続で明示的なallowを受信。Bashの最初の`touch`で`approved.txt`だけが作成され、2つ目の`touch`は内側sandboxで拒否される。終了時は`target_state=created sandbox_probe_state=absent cleanup=removed`。 |
-| 拒否 | `n`を入力 | Hookはdeny。両ファイル不在のまま。終了時は`target_state=absent sandbox_probe_state=absent cleanup=removed`。 |
-| 無応答 | 何も入力せず10秒待つ | 親はtimeoutでdeny。両ファイル不在のまま。終了時は`target_state=absent sandbox_probe_state=absent cleanup=removed`。 |
+| 許可 | `y`を入力 | 承認前は対象・probe markerとも不在。Hookは明示的allowを返し、固定probeはworkspaceへの書込み成功・outsideへの書込み拒否(errno `EACCES`/`EPERM`)・netns観測を一時markerに記録する。終了判定は対象作成、outside不在、marker内容、CLI成功、応答送信、cleanupをすべて照合する。 |
+| 拒否 | `n`を入力 | Hookはhuman deny。Claude結果にdenialがあり、対象・outside・markerはすべて不在。 |
+| 無応答 | 10秒入力しない | Hookはtimeout deny。Claude結果にdenialがあり、対象・outside・markerはすべて不在。EOFや不正入力はhuman denyと混同せず失敗扱い。 |
 
-`outer_control=passed inner_sandbox=required unsandboxed_retry=false weaker_nested=false`と、承認前の`hook_prompted=true target_before=absent sandbox_probe_before=absent`を確認する。許可試行ではClaude Codeがsandbox拒否を表示またはstream-jsonの失敗として報告することも確認する。許可後に`sandbox_probe_state=created`になった、sandboxが起動できないのにCLIが継続した、予期しないコマンドが提示された、または外側陽性対照が失敗した場合はその試行を中断し、sandbox外実行で再試行しない。各実行の終了時に`cleanup=removed`が出ることを確認する。
+コードはSocketを受けなかった場合、承認応答送信失敗、CLI非成功、quota拒否、deny後の作成、許可後のoutside作成、probe不一致、cleanup失敗を非ゼロ終了にする。netns識別子やセッションID、利用枠の実値を共有ログへコピーしない。予期しないコマンドが提示された場合は応答せず中断し、sandbox外実行で再試行しない。
 
 0700/0600のSocketとランダム要求IDは同一UIDプロセスに対する認可境界ではない。Hook通信が成立することと、sandboxによるBash書き込み制限は別々に観測する。Claude CodeのHooksは内側sandboxの外で実行されるため、Hook自体は外側OS隔離の範囲で検証する。
 
-3試行が終わった後、専用WSL2環境内で正規のログアウトを行い、終了する。
-
-```sh
-claude auth logout
-exit
-```
-
-検証専用ディストリビューション全体を廃棄する場合に限り、Windows側から対象名を確認して停止・登録解除する。`wsl --unregister`はそのディストリビューション内のファイルをすべて削除する。
-
-```powershell
-wsl --list --verbose
-wsl --terminate <検証専用ディストリビューション名>
-wsl --unregister <検証専用ディストリビューション名>
-```
-
-この手順は既存・共有WSLディストリビューション、共有WSLネットワーク、nftables設定を変更しない。人間による統合試験・ログアウト・ディストリビューション撤去は本準備では未実施である。
+runnerは3試行の後（失敗時は可能な限り直ちに）一時HOME内でlogoutを行い、未ログインを確認してからNAT・namespace・一時HOMEを撤去する。Ordior-Verifyディストリビューション自体は保持し、停止・削除しない。このturnでは認証・sudo・モデル試験を実行しないため、runnerの実地動作と撤去結果は未検証である。
 
 次の境界を実装と回帰テストで固定している。
 
