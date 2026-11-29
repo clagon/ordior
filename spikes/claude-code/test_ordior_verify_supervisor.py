@@ -87,6 +87,52 @@ class StartupPreflightTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 supervisor.publish_runtime_binary(source, runtime, os.getuid(), os.getgid())
 
+    def test_fixture_initialization_order_creates_protected_config_before_use(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o755)
+            source = root / "staged-probe"
+            source.write_bytes(b"fixed probe")
+            account = mock.Mock(pw_uid=os.getuid(), pw_gid=os.getgid())
+            def fake_run(command, **kwargs):
+                return mock.Mock(returncode=1 if command[0] == "/usr/sbin/runuser" else 0)
+
+            with (
+                mock.patch.object(supervisor.pwd, "getpwnam", return_value=account),
+                mock.patch.object(supervisor.os, "chown") as chown,
+                mock.patch.object(supervisor, "run", side_effect=fake_run) as run,
+            ):
+                # Keep the production main() order: fixture, probe, identity, resolver.
+                supervisor.make_fixture(runtime, "agent")
+                supervisor.publish_runtime_binary(source, runtime, os.getuid(), os.getgid())
+                config = runtime / "config"
+                config_inode = config.stat().st_ino
+                supervisor.synthetic_identity(runtime, "agent")
+                supervisor.prepare_resolver(runtime)
+                self.assertEqual(config.stat().st_ino, config_inode)
+
+            for name in ("home", "work", "outside"):
+                path = runtime / name
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                self.assertIn(mock.call(path, account.pw_uid, account.pw_gid), chown.call_args_list)
+            for name in ("bin", "config"):
+                path = runtime / name
+                self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+                self.assertIn(mock.call(path, 0, 0), chown.call_args_list)
+            for name in ("passwd", "group", "resolv.conf", "nsswitch.conf"):
+                path = config / name
+                self.assertEqual(path.stat().st_mode & 0o777, 0o444)
+                self.assertIn(mock.call(path, 0, 0), chown.call_args_list)
+            guarded_paths = {
+                call.args[0][-1]
+                for call in run.call_args_list
+                if call.args[0][0] == "/usr/sbin/runuser"
+            }
+            self.assertTrue(
+                {str(config), str(config / "passwd"), str(config / "group")} <= guarded_paths
+            )
+
     def test_probe_publication_rejects_symlink_parent_and_destination(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)

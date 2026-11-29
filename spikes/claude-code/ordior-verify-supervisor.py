@@ -397,6 +397,7 @@ def start_slirp(netns):
 def prepare_resolver(runtime):
     """Mount a root-owned DNS bootstrap config before starting slirp4netns."""
     config = runtime / "config"
+    # make_fixture creates this root-owned directory before synthetic_identity.
     config.mkdir(mode=0o755, exist_ok=True)
     resolver = config / "resolv.conf"
     nsswitch = config / "nsswitch.conf"
@@ -479,13 +480,16 @@ def lock_down_network(state, netns, runtime, addresses):
 
 
 def make_fixture(runtime, agent):
-    """Create only the temporary home and synthetic filesystem fixtures."""
+    """Create root-controlled config/bin and agent-owned writable fixtures."""
     account = pwd.getpwnam(agent)
-    for name in ("home", "work", "outside", "bin"):
+    agent_owned = {"home", "work", "outside"}
+    for name in ("home", "work", "outside", "bin", "config"):
         path = runtime / name
-        path.mkdir(mode=0o700 if name in {"home", "work", "outside"} else 0o755)
-        os.chown(path, account.pw_uid if name != "bin" else 0, account.pw_gid if name != "bin" else 0)
-        path.chmod(0o700 if name in {"home", "work", "outside"} else 0o755)
+        mode = 0o700 if name in agent_owned else 0o755
+        uid, gid = (account.pw_uid, account.pw_gid) if name in agent_owned else (0, 0)
+        path.mkdir(mode=mode)
+        os.chown(path, uid, gid)
+        path.chmod(mode)
     claude_home = runtime / "home" / ".claude"
     claude_home.mkdir(mode=0o700)
     os.chown(claude_home, account.pw_uid, account.pw_gid)
@@ -495,15 +499,17 @@ def make_fixture(runtime, agent):
 def synthetic_identity(runtime, agent):
     """Provide only the selected agent identity inside bubblewrap."""
     account = pwd.getpwnam(agent)
-    (runtime / "config" / "passwd").write_text(
+    config = runtime / "config"
+    (config / "passwd").write_text(
         f"{agent}:x:{account.pw_uid}:{account.pw_gid}:Agent:/home/agent:/usr/sbin/nologin\n",
         encoding="ascii",
     )
-    (runtime / "config" / "group").write_text(f"{agent}:x:{account.pw_gid}:\n", encoding="ascii")
+    (config / "group").write_text(f"{agent}:x:{account.pw_gid}:\n", encoding="ascii")
     for name in ("passwd", "group"):
-        path = runtime / "config" / name
+        path = config / name
         os.chown(path, 0, 0)
         path.chmod(0o444)
+    ensure_agent_cannot_write((config, config / "passwd", config / "group"), agent)
 
 
 def bwrap_prefix(args, runtime):
