@@ -17,7 +17,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
 	exit 1
 fi
 go_version=$(go version)
-if [[ "$go_version" != *'go1.22.2 '* ]]; then
+if [[ ! "$go_version" =~ ^go\ version\ go1\.22\.2([[:space:]]|$) ]]; then
 	echo 'This verified preparation path requires Go 1.22.2.' >&2
 	exit 1
 fi

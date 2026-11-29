@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
 
 DOMAINS = (
@@ -33,6 +34,8 @@ EXPECTED = {
 }
 TABLE = "ordior_egress"
 MOUNTED_PATHS = []
+WORK_DEADLINE = None
+CLEANUP_MODE = False
 
 
 class SetupError(RuntimeError):
@@ -41,6 +44,11 @@ class SetupError(RuntimeError):
 
 def run(command, *, input_text=None, check=True, capture=False, timeout=30):
     """Run one fixed argument vector and keep command output out of logs."""
+    if WORK_DEADLINE is not None and not CLEANUP_MODE:
+        remaining = WORK_DEADLINE - time.monotonic()
+        if remaining <= 0:
+            raise SetupError("600-second work budget exhausted; cleanup reserve remains")
+        timeout = min(timeout, remaining)
     result = subprocess.run(
         command,
         input=input_text,
@@ -58,8 +66,17 @@ def run(command, *, input_text=None, check=True, capture=False, timeout=30):
 def version(command, expected):
     """Require a known tool version without printing unrelated command output."""
     result = run(command, capture=True)
-    if expected not in (result.stdout + result.stderr):
+    if not version_matches(result.stdout + result.stderr, expected):
         raise SetupError(f"unsupported tool version: {pathlib.Path(command[0]).name}")
+
+
+def version_matches(output, expected):
+    """Match a full version token, except systemd's pinned major version."""
+    if expected == "systemd 255":
+        return re.search(r"(?<![A-Za-z0-9_])systemd\s+255(?![A-Za-z0-9_])", output) is not None
+    versions = re.findall(r"(?<![A-Za-z0-9_.+-])v?\d+(?:\.\d+)+(?![A-Za-z0-9_.+-])", output)
+    expected_version = expected.removeprefix("v")
+    return any(version.removeprefix("v") == expected_version for version in versions)
 
 
 def account_preflight(user):
@@ -395,7 +412,7 @@ def run_human_tests(args, runtime, netns):
     agent_prefix = ["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/setpriv", "--no-new-privs", *prefix]
     for executable, expected in ((cli, EXPECTED["claude"]), (node, EXPECTED["node"])):
         result = run_in_netns(netns, [*agent_prefix, executable, "--version"], capture=True)
-        if expected not in result.stdout + result.stderr:
+        if not version_matches(result.stdout + result.stderr, expected):
             raise SetupError("unsupported Claude Code or Node.js version inside bubblewrap")
     args.login_started = True
     run_in_netns(netns, [*agent_prefix, cli, "auth", "login", "--claudeai"], timeout=300)
@@ -465,10 +482,12 @@ def firewall_counters(netns):
 
 
 def main():
+    global CLEANUP_MODE, WORK_DEADLINE
     parser = argparse.ArgumentParser()
     for option in ("unit", "distro-name", "agent-user", "claude-bin", "claude-root", "node-root", "binary", "expected-head", "expected-sha256"):
         parser.add_argument("--" + option, required=True)
     args = parser.parse_args()
+    WORK_DEADLINE = time.monotonic() + 600
     if not re.fullmatch(r"ordior-issue7-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", args.unit):
         raise SetupError("temporary systemd unit name is invalid")
     if os.geteuid() != 0:
@@ -514,6 +533,7 @@ def main():
     except Exception as exc:  # cleanup must still release this one temporary namespace
         errors.append(exc)
     finally:
+        CLEANUP_MODE = True
         if args.login_started and netns.exists():
             try:
                 logout(args, runtime, netns)

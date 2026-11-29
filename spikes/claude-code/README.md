@@ -11,6 +11,7 @@ claude --version
 claude auth status
 GO111MODULE=off go test -race ./...
 GO111MODULE=off go vet ./...
+python3 -B -m unittest test_ordior_verify_supervisor.py
 GO111MODULE=off go run . -prompt 'Reply with exactly: claude-code-ok'
 ```
 
@@ -105,7 +106,7 @@ GO111MODULE=off go test -race ./...
 GO111MODULE=off go vet ./...
 ```
 
-この起動スクリプトは一時HOME内でClaude CodeのversionとOAuth状態を確認し、ログイン後にGo検証バイナリを3回起動する。各起動はモデル呼び出しを伴うプロセス起動1回で、`--max-turns 2`まで複数turnの可能性がある。Sonnetを指定し、セッション永続化と不要な接続を無効化する。利用枠と3回分の起動を見込む。各起動ではGo検証fixtureとSocketを新しく作り、同じ一時HOME内の認証だけを共有する。
+この起動スクリプトは一時HOME内でClaude CodeのversionとOAuth状態を確認し、ログイン後にGo検証バイナリを3回起動する。各起動はモデル呼び出しを伴うプロセス起動1回で、`--max-turns 2`まで複数turnの可能性がある。Sonnetを指定し、セッション永続化と不要な接続を無効化する。利用枠と3回分の起動を見込む。各起動ではGo検証fixtureとSocketを新しく作り、同じ一時HOME内の認証だけを共有する。systemd unitの上限は900秒、supervisorのsetup・認証・試行は合計600秒までとし、logout・NAT停止・namespace解放・一時データ撤去のため300秒を残す。600秒の作業予算を超えると試験は失敗し、残り時間で撤去を試みる。
 
 各起動で親プロセスに表示される固定要求だけに応答する。
 
