@@ -203,6 +203,32 @@ def ensure_agent_can_read_execute(paths, agent):
                 raise SetupError("agent UID cannot read or execute a configured runtime path")
 
 
+def run_reported_phase(name, action):
+    """Report a fixed phase label and exception type without command details."""
+    print(f"ordior-verify: phase={name} status=started", flush=True)
+    try:
+        result = action()
+    except Exception as exc:
+        print(
+            f"ordior-verify: phase={name} status=failed error={type(exc).__name__}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    print(f"ordior-verify: phase={name} status=passed", flush=True)
+    return result
+
+
+def record_failure(errors, phase, error):
+    """Record a fixed phase and exception type without exposing exception text."""
+    print(
+        f"ordior-verify: phase={phase} status=failed error={type(error).__name__}",
+        file=sys.stderr,
+        flush=True,
+    )
+    errors.append(error)
+
+
 def create_netns_handle(runtime, netns, uid=0, gid=0):
     """Create exactly one empty root-owned namespace mountpoint in RuntimeDirectory."""
     runtime = pathlib.Path(runtime).resolve(strict=True)
@@ -565,40 +591,54 @@ def bwrap_prefix(args, runtime):
 
 def run_human_tests(args, runtime, netns):
     """Authenticate interactively and run the three isolated, bounded trials."""
-    prefix = bwrap_prefix(args, runtime)
+    prefix = run_reported_phase("bubblewrap_preflight", lambda: bwrap_prefix(args, runtime))
     cli = str(pathlib.Path(args.claude_bin).resolve())
     node = str(pathlib.Path(args.node_root).resolve() / "bin" / "node")
     agent_prefix = ["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/setpriv", "--no-new-privs", *prefix]
-    for executable, expected in ((cli, EXPECTED["claude"]), (node, EXPECTED["node"])):
+
+    def verify_version(executable, expected):
         result = run_in_netns(netns, [*agent_prefix, executable, "--version"], capture=True)
         if not version_matches(result.stdout + result.stderr, expected):
             raise SetupError("unsupported Claude Code or Node.js version inside bubblewrap")
+
+    run_reported_phase("claude_version", lambda: verify_version(cli, EXPECTED["claude"]))
+    run_reported_phase("node_version", lambda: verify_version(node, EXPECTED["node"]))
     args.login_started = True
-    run_in_netns(netns, [*agent_prefix, cli, "auth", "login", "--claudeai"], timeout=300)
-    status = run_in_netns(
-        netns,
-        [*agent_prefix, cli, "auth", "status"],
-        capture=True,
-        timeout=30,
+    run_reported_phase(
+        "oauth_login",
+        lambda: run_in_netns(netns, [*agent_prefix, cli, "auth", "login", "--claudeai"], timeout=300),
     )
-    try:
-        auth = json.loads(status.stdout)
-    except json.JSONDecodeError as exc:
-        raise SetupError("Claude authentication status was not valid JSON") from exc
-    if auth.get("loggedIn") is not True or auth.get("authMethod") != "claude.ai":
-        raise SetupError("temporary HOME is not authenticated with claude.ai subscription OAuth")
+
+    def verify_auth_status():
+        status = run_in_netns(
+            netns,
+            [*agent_prefix, cli, "auth", "status"],
+            capture=True,
+            timeout=30,
+        )
+        try:
+            auth = json.loads(status.stdout)
+        except json.JSONDecodeError as exc:
+            raise SetupError("Claude authentication status was not valid JSON") from exc
+        if auth.get("loggedIn") is not True or auth.get("authMethod") != "claude.ai":
+            raise SetupError("temporary HOME is not authenticated with claude.ai subscription OAuth")
+
+    run_reported_phase("oauth_status", verify_auth_status)
     print("claude_auth: logged_in=true auth_method=claude.ai", flush=True)
 
     for label, expected in (("allow", "allow"), ("deny", "human_deny"), ("timeout", "timeout")):
         print(f"\n=== PermissionRequest trial: {label} ===", flush=True)
-        result = run_in_netns(
-            netns,
-            [*agent_prefix, "/usr/local/bin/claude-code-issue7", "-permission-inner-sandbox-test", "-permission-expected-outcome", expected, "-cli", cli],
-            check=False,
-            timeout=240,
-        )
-        if result.returncode != 0:
-            raise SetupError(f"PermissionRequest {label} trial failed; stopping without relaxing policy")
+        def run_trial():
+            result = run_in_netns(
+                netns,
+                [*agent_prefix, "/usr/local/bin/claude-code-issue7", "-permission-inner-sandbox-test", "-permission-expected-outcome", expected, "-cli", cli],
+                check=False,
+                timeout=240,
+            )
+            if result.returncode != 0:
+                raise SetupError(f"PermissionRequest {label} trial failed; stopping without relaxing policy")
+
+        run_reported_phase(f"permission_{label}", run_trial)
     print("All three PermissionRequest trials passed.", flush=True)
 
 
@@ -696,24 +736,26 @@ def main():
         print(f"outer_isolation: netns_separate=true pinned_domain_count={len(addresses)} dns_closed=true", flush=True)
         run_human_tests(args, runtime, netns)
     except Exception as exc:  # cleanup must still release this one temporary namespace
-        errors.append(exc)
+        record_failure(errors, "integration_run", exc)
     finally:
         CLEANUP_MODE = True
         if args.login_started and network.verified:
             try:
-                logout(args, runtime, netns)
+                run_reported_phase("oauth_logout", lambda: logout(args, runtime, netns))
                 print("claude_auth: logged_in=false", flush=True)
             except Exception as exc:
-                errors.append(exc)
+                record_failure(errors, "oauth_logout", exc)
         counters_seen = False
         if network.firewall_installed:
             try:
                 counters_seen = firewall_counters(network, netns)
                 print(f"outer_isolation: firewall_counters_observed={counters_seen}", flush=True)
                 if not counters_seen:
-                    errors.append(SetupError("temporary firewall counters were not observed"))
+                    record_failure(
+                        errors, "firewall_counters", SetupError("temporary firewall counters were not observed")
+                    )
             except Exception as exc:
-                errors.append(exc)
+                record_failure(errors, "firewall_counters", exc)
         if slirp is not None:
             try:
                 os.close(slirp_exit_fd)
@@ -725,12 +767,12 @@ def main():
                 slirp.kill()
                 slirp.wait()
                 nat_stopped = True
-                errors.append(exc)
+                record_failure(errors, "nat_stop", exc)
         if network.firewall_installed and nat_stopped:
             try:
                 run_nft(network, netns, ["/usr/sbin/nft", "delete", "table", "inet", TABLE])
             except Exception as exc:
-                errors.append(exc)
+                record_failure(errors, "firewall_cleanup", exc)
         if network.handle_created:
             try:
                 mounted = run(["/usr/bin/mountpoint", "-q", str(netns)], check=False)
@@ -740,23 +782,27 @@ def main():
                     raise SetupError("could not verify temporary namespace mount state")
                 netns.unlink()
             except Exception as exc:
-                errors.append(exc)
+                record_failure(errors, "namespace_cleanup", exc)
         for mount_path in reversed(MOUNTED_PATHS):
             try:
                 run(["/usr/bin/umount", mount_path])
             except Exception as exc:
-                errors.append(exc)
+                record_failure(errors, "host_mount_cleanup", exc)
         MOUNTED_PATHS.clear()
         for path in (runtime / "home", runtime / "work", runtime / "outside", runtime / "bin", runtime / "config"):
             if path.exists():
                 try:
                     shutil.rmtree(path)
                 except Exception as exc:
-                    errors.append(exc)
+                    record_failure(errors, "fixture_cleanup", exc)
         if network.handle_created and netns.exists():
-            errors.append(SetupError("temporary network namespace handle remains"))
+            record_failure(
+                errors, "namespace_cleanup", SetupError("temporary network namespace handle remains")
+            )
         if (runtime / "home").exists():
-            errors.append(SetupError("temporary authentication HOME remains"))
+            record_failure(
+                errors, "fixture_cleanup", SetupError("temporary authentication HOME remains")
+            )
 
     if errors:
         for error in errors:

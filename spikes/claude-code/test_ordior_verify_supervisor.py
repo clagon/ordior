@@ -1,11 +1,13 @@
 """Regression tests for the human-operated outer isolation supervisor."""
 
 import importlib.util
+import io
 import os
 import pathlib
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 
@@ -32,6 +34,73 @@ class VersionMatchTest(unittest.TestCase):
 
 class StartupPreflightTest(unittest.TestCase):
     """Cover auth-free startup guards before privileged integration work."""
+
+    def test_reported_phase_emits_fixed_status_without_exception_details(self):
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        def fail_with_private_detail():
+            raise supervisor.SetupError("private diagnostic detail")
+
+        with redirect_stdout(output), redirect_stderr(errors):
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.run_reported_phase("fixed_phase", fail_with_private_detail)
+
+        self.assertEqual(output.getvalue(), "ordior-verify: phase=fixed_phase status=started\n")
+        self.assertEqual(
+            errors.getvalue(),
+            "ordior-verify: phase=fixed_phase status=failed error=SetupError\n",
+        )
+        self.assertNotIn("private diagnostic detail", output.getvalue() + errors.getvalue())
+
+        passed_output = io.StringIO()
+        with redirect_stdout(passed_output):
+            result = supervisor.run_reported_phase("fixed_success", lambda: 17)
+        self.assertEqual(result, 17)
+        self.assertEqual(
+            passed_output.getvalue(),
+            "ordior-verify: phase=fixed_success status=started\n"
+            "ordior-verify: phase=fixed_success status=passed\n",
+        )
+
+    def test_record_failure_reports_fixed_phase_without_exception_details(self):
+        output = io.StringIO()
+        failures = []
+        with redirect_stderr(output):
+            supervisor.record_failure(failures, "fixed_cleanup", OSError("private path detail"))
+
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(
+            output.getvalue(),
+            "ordior-verify: phase=fixed_cleanup status=failed error=OSError\n",
+        )
+        self.assertNotIn("private path detail", output.getvalue())
+
+    def test_human_test_preflight_failure_is_labeled_before_authentication(self):
+        args = mock.Mock(
+            claude_bin="/unused/claude",
+            node_root="/unused/node",
+            agent_user="agent",
+            login_started=False,
+        )
+        output = io.StringIO()
+        errors = io.StringIO()
+        with (
+            mock.patch.object(
+                supervisor,
+                "bwrap_prefix",
+                side_effect=supervisor.SetupError("private preflight detail"),
+            ),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.run_human_tests(args, pathlib.Path("/run/fixed-test"), pathlib.Path("/run/fixed-netns"))
+
+        self.assertIn("phase=bubblewrap_preflight status=started", output.getvalue())
+        self.assertIn("phase=bubblewrap_preflight status=failed error=SetupError", errors.getvalue())
+        self.assertNotIn("private preflight detail", output.getvalue() + errors.getvalue())
+        self.assertFalse(args.login_started)
 
     def test_empty_agent_process_list_accepts_ps_status_one(self):
         supervisor.check_agent_idle_result(1, "", "")
