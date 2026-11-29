@@ -676,7 +676,7 @@ def verify_bwrap_start(netns, launcher_prefix):
     except subprocess.TimeoutExpired as exc:
         raise DiagnosticFailure("timeout") from exc
     except OSError as exc:
-        raise DiagnosticFailure("bubblewrap_start_failure") from exc
+        raise DiagnosticFailure("unknown") from exc
     if result.returncode != 0:
         raise DiagnosticFailure("bubblewrap_start_failure", result.returncode)
     if not version_matches(result.stdout + result.stderr, EXPECTED["bwrap"]):
@@ -696,7 +696,7 @@ def verify_bwrap_sandbox_start(netns, agent_prefix):
     except subprocess.TimeoutExpired as exc:
         raise DiagnosticFailure("timeout") from exc
     except OSError as exc:
-        raise DiagnosticFailure("namespace_mount_permission_failure") from exc
+        raise DiagnosticFailure("unknown") from exc
     if result.returncode != 0:
         raise DiagnosticFailure("namespace_mount_permission_failure", result.returncode)
 
@@ -714,7 +714,7 @@ def verify_cli_version(netns, agent_prefix, executable, expected):
     except subprocess.TimeoutExpired as exc:
         raise DiagnosticFailure("timeout") from exc
     except OSError as exc:
-        raise DiagnosticFailure("cli_exec_failure") from exc
+        raise DiagnosticFailure("unknown") from exc
 
     child_output, child_started, child_exit_code, malformed = parse_bwrap_json_status(result.stdout)
     if malformed:

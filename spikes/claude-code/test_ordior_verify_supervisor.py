@@ -57,6 +57,25 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         self.assertEqual(caught.exception.error_class, "namespace_mount_permission_failure")
         self.assertEqual(caught.exception.exit_code, 1)
 
+    def test_launcher_os_errors_are_unknown_when_the_failing_process_is_ambiguous(self):
+        netns = pathlib.Path("/run/netns")
+        cases = (
+            (supervisor.verify_bwrap_start, (netns, ["runuser", "setpriv"])),
+            (supervisor.verify_bwrap_sandbox_start, (netns, ["runuser", "bwrap"])),
+            (
+                supervisor.verify_cli_version,
+                (netns, ["runuser", "bwrap"], "/fixed/claude", "2.1.330"),
+            ),
+        )
+        for action, arguments in cases:
+            with self.subTest(action=action.__name__), mock.patch.object(
+                supervisor, "run_in_netns", side_effect=OSError("private launcher detail")
+            ):
+                with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                    action(*arguments)
+                self.assertEqual(caught.exception.error_class, "unknown")
+                self.assertIsNone(caught.exception.exit_code)
+
     def test_cli_exec_failure_nonzero_timeout_and_version_mismatch_are_distinct(self):
         netns = pathlib.Path("/run/netns")
         command = (["runuser", "bwrap"], "/opt/claude/bin/claude", "2.1.330")
