@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import os
 import pathlib
 import subprocess
@@ -45,6 +46,367 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         self.assertIn("os.execv(sys.argv[1], sys.argv[1:])", supervisor.CLI_EXEC_LAUNCHER)
         self.assertIn(supervisor.CLI_EXEC_FAILURE_MARKER, supervisor.CLI_EXEC_LAUNCHER)
         self.assertEqual(supervisor.CLI_EXEC_LAUNCHER.count("os.execv("), 1)
+
+    def test_cli_launcher_executes_a_fake_program_and_reports_exec_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = pathlib.Path(temporary) / "fake-claude"
+            executable.write_text("#!/bin/sh\nprintf '2.1.330 (Claude Code)\\n'\n", encoding="ascii")
+            executable.chmod(0o555)
+            success = subprocess.run(
+                [sys.executable, "-c", supervisor.CLI_EXEC_LAUNCHER, str(executable), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            failure = subprocess.run(
+                [sys.executable, "-c", supervisor.CLI_EXEC_LAUNCHER, str(executable) + ".missing", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+
+        self.assertEqual(success.returncode, 0)
+        self.assertEqual(success.stdout, "2.1.330 (Claude Code)\n")
+        self.assertEqual(success.stderr, "")
+        self.assertEqual(failure.returncode, 125)
+        self.assertEqual(failure.stderr, supervisor.CLI_EXEC_FAILURE_MARKER + "\n")
+
+    def test_offline_resolver_uses_only_empty_hosts_and_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = pathlib.Path(temporary) / "config"
+            config.mkdir()
+            with (
+                mock.patch.object(supervisor, "MOUNTED_PATHS", []),
+                mock.patch.object(supervisor.os, "chown") as chown,
+                mock.patch.object(supervisor, "run") as run,
+            ):
+                supervisor.prepare_offline_resolver(pathlib.Path(temporary))
+                self.assertEqual((config / "hosts").read_text(), "")
+                self.assertEqual((config / "resolv.conf").read_text(), "")
+                self.assertEqual(
+                    (config / "nsswitch.conf").read_text(),
+                    "hosts: files\npasswd: files\ngroup: files\n",
+                )
+                self.assertEqual(
+                    supervisor.MOUNTED_PATHS,
+                    ["/etc/resolv.conf", "/etc/nsswitch.conf"],
+                )
+            self.assertEqual(chown.call_count, 3)
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(all("dns" not in str(call) for call in run.call_args_list))
+
+    def test_cli_startup_test_calls_only_shared_startup_diagnostics(self):
+        args = mock.Mock()
+        runtime = pathlib.Path("/run/fixed-runtime")
+        netns = pathlib.Path("/run/fixed-netns")
+        with (
+            mock.patch.object(supervisor, "startup_diagnostics") as diagnostics,
+            mock.patch.object(supervisor, "run_in_netns") as command,
+            mock.patch.object(supervisor, "logout") as logout,
+            redirect_stdout(io.StringIO()),
+        ):
+            supervisor.run_cli_startup_tests(args, runtime, netns)
+        diagnostics.assert_called_once_with(args, runtime, netns)
+        command.assert_not_called()
+        logout.assert_not_called()
+
+    def test_deny_all_firewall_installs_ipv4_ipv6_input_forward_and_output_drops(self):
+        state = supervisor.NetworkNamespaceState()
+        with mock.patch.object(supervisor, "run_nft") as run_nft:
+            supervisor.install_deny_all_firewall(state, pathlib.Path("/run/netns"))
+
+        self.assertTrue(state.firewall_installed)
+        self.assertEqual(run_nft.call_count, 2)
+        rules = run_nft.call_args_list[0].kwargs["input_text"]
+        for hook in ("input", "forward", "output"):
+            self.assertIn(f"chain {hook}", rules)
+            self.assertIn(f"hook {hook} priority 0; policy drop", rules)
+        self.assertNotIn("accept", rules)
+        self.assertNotIn("dport 53", rules)
+
+    def test_deny_all_firewall_verifier_rejects_an_accept_rule(self):
+        state = supervisor.NetworkNamespaceState()
+        state.separated = True
+        state.identity = "net:[123]"
+        state.shared_identity = "net:[456]"
+        chains = [
+            {"chain": {"table": "ordior_egress", "name": name, "type": "filter", "hook": name,
+                       "policy": "drop"}}
+            for name in ("input", "forward", "output")
+        ]
+        rules = [
+            {"rule": {"table": "ordior_egress", "chain": name,
+                      "expr": [{"counter": {}}, {"drop": None}]}}
+            for name in ("input", "forward", "output")
+        ]
+        result = mock.Mock(returncode=0, stdout=json.dumps({"nftables": chains + rules}), stderr="")
+        with mock.patch.object(supervisor, "run_nft", return_value=result):
+            supervisor.verify_deny_all_firewall(state, pathlib.Path("/run/netns"))
+
+        rules[1]["rule"]["expr"] = [{"accept": None}]
+        result.stdout = json.dumps({"nftables": chains + rules})
+        with mock.patch.object(supervisor, "run_nft", return_value=result):
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.verify_deny_all_firewall(state, pathlib.Path("/run/netns"))
+
+    def test_offline_network_requires_only_loopback_and_no_non_loopback_routes(self):
+        state = supervisor.NetworkNamespaceState()
+        netns = pathlib.Path("/run/netns")
+        outputs = (
+            "1: lo: <LOOPBACK,UP> mtu 65536\n",
+            "local 127.0.0.0/8 dev lo scope host src 127.0.0.1\n",
+            "local ::1 dev lo proto kernel metric 0\n",
+        )
+        with (
+            mock.patch.object(
+                supervisor,
+                "run_in_netns",
+                side_effect=[mock.Mock(stdout=output) for output in outputs],
+            ),
+            mock.patch.object(supervisor, "verify_deny_all_firewall") as verify_firewall,
+        ):
+            supervisor.verify_offline_network(state, netns)
+        verify_firewall.assert_called_once_with(state, netns)
+
+        with (
+            mock.patch.object(
+                supervisor,
+                "run_in_netns",
+                side_effect=[
+                    mock.Mock(stdout="1: lo: <LOOPBACK,UP> mtu 65536\n"),
+                    mock.Mock(stdout="127.0.0.0/8 dev lo scope link\n"),
+                    mock.Mock(stdout="default via 2001:db8::1 dev eth0\n"),
+                ],
+            ),
+            mock.patch.object(supervisor, "verify_deny_all_firewall") as verify_firewall,
+        ):
+            with self.assertRaises(supervisor.SetupError):
+                supervisor.verify_offline_network(state, netns)
+        verify_firewall.assert_not_called()
+
+    def test_offline_network_setup_uses_no_dns_or_nat_phases(self):
+        phases = []
+        action_patches = (
+            "create_netns",
+            "install_deny_all_firewall",
+            "prepare_offline_resolver",
+            "verify_offline_network",
+            "start_slirp",
+            "resolve_public_ipv4",
+            "lock_down_network",
+        )
+        with ExitStack() as stack:
+            actions = {name: stack.enter_context(mock.patch.object(supervisor, name)) for name in action_patches}
+            run_in_netns = stack.enter_context(mock.patch.object(supervisor, "run_in_netns"))
+            run_in_netns.return_value = mock.Mock(stdout="")
+
+            def report(phase, action):
+                phases.append(phase)
+                return action()
+
+            stack.enter_context(mock.patch.object(supervisor, "run_reported_phase", side_effect=report))
+            with redirect_stdout(io.StringIO()):
+                supervisor.prepare_offline_network(
+                    pathlib.Path("/run/fixed-runtime"),
+                    pathlib.Path("/run/fixed-netns"),
+                    supervisor.NetworkNamespaceState(),
+                )
+
+        self.assertEqual(
+            phases,
+            [
+                "network_namespace_setup",
+                "deny_all_firewall",
+                "loopback_setup",
+                "offline_resolver_preparation",
+                "offline_network_check",
+            ],
+        )
+        for name in ("start_slirp", "resolve_public_ipv4", "lock_down_network"):
+            actions[name].assert_not_called()
+
+    def test_offline_network_phase_failures_stop_later_phases_and_run_cleanup(self):
+        phases = (
+            ("network_namespace_setup", "create_netns"),
+            ("deny_all_firewall", "install_deny_all_firewall"),
+            ("loopback_setup", "run_in_netns"),
+            ("offline_resolver_preparation", "prepare_offline_resolver"),
+            ("offline_network_check", "verify_offline_network"),
+        )
+        for failed_index, (label, _) in enumerate(phases):
+            with self.subTest(phase=label), ExitStack() as stack:
+                actions = {
+                    name: stack.enter_context(mock.patch.object(supervisor, name))
+                    for _, name in phases
+                }
+                for _, name in phases:
+                    actions[name].return_value = None
+                actions[phases[failed_index][1]].side_effect = supervisor.SetupError("private detail")
+                cleanup = mock.Mock()
+                errors = []
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    supervisor.run_with_cleanup(
+                        lambda: supervisor.prepare_offline_network(
+                            pathlib.Path("/run/fixed-runtime"),
+                            pathlib.Path("/run/fixed-netns"),
+                            supervisor.NetworkNamespaceState(),
+                        ),
+                        cleanup,
+                        errors,
+                    )
+
+                self.assertIn(f"phase={label} status=failed error_class=unknown", stderr.getvalue())
+                self.assertNotIn("private detail", stdout.getvalue() + stderr.getvalue())
+                self.assertEqual(len(errors), 1)
+                cleanup.assert_called_once_with()
+                for _, name in phases[: failed_index + 1]:
+                    actions[name].assert_called_once()
+                for _, name in phases[failed_index + 1 :]:
+                    actions[name].assert_not_called()
+
+    def test_startup_diagnostic_phase_failures_stop_later_checks(self):
+        phases = (
+            ("bubblewrap_preflight", "bwrap_prefix"),
+            ("bubblewrap_start", "verify_bwrap_start"),
+            ("bubblewrap_sandbox_setup", "verify_bwrap_sandbox_start"),
+            ("claude_version", "verify_cli_version"),
+            ("node_version", "verify_cli_version"),
+        )
+        args = mock.Mock(
+            agent_user="agent",
+            claude_bin="/fixed/claude",
+            node_root="/fixed/node",
+        )
+        for failed_index, (label, _) in enumerate(phases):
+            with self.subTest(phase=label), ExitStack() as stack:
+                prefix_check = stack.enter_context(mock.patch.object(supervisor, "bwrap_prefix", return_value=["/usr/bin/bwrap", "--"]))
+                bwrap_check = stack.enter_context(mock.patch.object(supervisor, "verify_bwrap_start"))
+                sandbox_check = stack.enter_context(mock.patch.object(supervisor, "verify_bwrap_sandbox_start"))
+                cli_check = stack.enter_context(mock.patch.object(supervisor, "verify_cli_version"))
+                cli_check.return_value = None
+                actions = {
+                    "bwrap_prefix": prefix_check,
+                    "verify_bwrap_start": bwrap_check,
+                    "verify_bwrap_sandbox_start": sandbox_check,
+                    "verify_cli_version": cli_check,
+                }
+                failed_action = actions[phases[failed_index][1]]
+                if failed_action is cli_check and label == "node_version":
+                    cli_check.side_effect = [None, supervisor.SetupError("private detail")]
+                else:
+                    failed_action.side_effect = supervisor.SetupError("private detail")
+                errors = []
+                cleanup = mock.Mock()
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    supervisor.run_with_cleanup(
+                        lambda: supervisor.startup_diagnostics(
+                            args, pathlib.Path("/run/fixed-runtime"), pathlib.Path("/run/fixed-netns")
+                        ),
+                        cleanup,
+                        errors,
+                    )
+
+                self.assertIn(f"phase={label} status=failed error_class=unknown", stderr.getvalue())
+                self.assertNotIn("private detail", stdout.getvalue() + stderr.getvalue())
+                self.assertEqual(len(errors), 1)
+                cleanup.assert_called_once_with()
+                prefix_check.assert_called_once()
+                self.assertEqual(bwrap_check.call_count, int(failed_index >= 1))
+                self.assertEqual(sandbox_check.call_count, int(failed_index >= 2))
+                self.assertEqual(cli_check.call_count, 1 if label == "claude_version" else 2 if label == "node_version" else 0)
+
+    def test_mode_dispatch_preserves_integration_path_and_offline_failure_cleanup(self):
+        args = mock.Mock(mode=supervisor.MODE_CLI_STARTUP_ONLY, agent_user="agent")
+        runtime = pathlib.Path("/run/fixed-runtime")
+        netns = pathlib.Path("/run/fixed-netns")
+        network = supervisor.NetworkNamespaceState()
+        start_nat = mock.Mock()
+        cleanup = mock.Mock()
+        errors = []
+        with (
+            mock.patch.object(supervisor, "prepare_offline_network", side_effect=supervisor.SetupError("private")) as offline,
+            mock.patch.object(supervisor, "run_cli_startup_tests") as cli_checks,
+            mock.patch.object(supervisor, "prepare_network") as integration_network,
+            mock.patch.object(supervisor, "run_human_tests") as integration_tests,
+        ):
+            supervisor.run_with_cleanup(
+                lambda: supervisor.run_verification_mode(args, runtime, netns, network, start_nat),
+                cleanup,
+                errors,
+            )
+            offline.assert_called_once_with(runtime, netns, network)
+            cli_checks.assert_not_called()
+            integration_network.assert_not_called()
+            integration_tests.assert_not_called()
+        cleanup.assert_called_once_with()
+        self.assertEqual(len(errors), 1)
+
+        errors = []
+        cleanup = mock.Mock()
+        with (
+            mock.patch.object(supervisor, "prepare_offline_network") as offline,
+            mock.patch.object(supervisor, "run_cli_startup_tests", side_effect=supervisor.SetupError("private")) as cli_checks,
+            mock.patch.object(supervisor, "prepare_network") as integration_network,
+            mock.patch.object(supervisor, "run_human_tests") as integration_tests,
+        ):
+            supervisor.run_with_cleanup(
+                lambda: supervisor.run_verification_mode(args, runtime, netns, network, start_nat),
+                cleanup,
+                errors,
+            )
+        offline.assert_called_once_with(runtime, netns, network)
+        cli_checks.assert_called_once_with(args, runtime, netns)
+        integration_network.assert_not_called()
+        integration_tests.assert_not_called()
+        cleanup.assert_called_once_with()
+        self.assertEqual(len(errors), 1)
+
+        args.mode = supervisor.MODE_INTEGRATION
+        with (
+            mock.patch.object(supervisor, "prepare_offline_network") as offline,
+            mock.patch.object(supervisor, "run_cli_startup_tests") as cli_checks,
+            mock.patch.object(supervisor, "prepare_network") as integration_network,
+            mock.patch.object(supervisor, "run_human_tests") as integration_tests,
+        ):
+            supervisor.run_verification_mode(args, runtime, netns, network, start_nat)
+        integration_network.assert_called_once_with(runtime, netns, network, "agent", start_nat)
+        integration_tests.assert_called_once_with(args, runtime, netns)
+        offline.assert_not_called()
+        cli_checks.assert_not_called()
+
+    def test_firewall_cleanup_keeps_integration_counter_requirement_separate(self):
+        state = supervisor.NetworkNamespaceState()
+        state.firewall_installed = True
+        args = mock.Mock(mode=supervisor.MODE_CLI_STARTUP_ONLY)
+        errors = []
+        with (
+            mock.patch.object(supervisor, "firewall_counters") as counters,
+            mock.patch.object(supervisor, "verify_offline_network") as verify,
+            redirect_stdout(io.StringIO()),
+        ):
+            supervisor.check_firewall_cleanup(args, state, pathlib.Path("/run/netns"), errors)
+        counters.assert_not_called()
+        verify.assert_called_once_with(state, pathlib.Path("/run/netns"))
+        self.assertEqual(errors, [])
+
+        args.mode = supervisor.MODE_INTEGRATION
+        errors = []
+        with (
+            mock.patch.object(supervisor, "firewall_counters", return_value=False) as counters,
+            mock.patch.object(supervisor, "verify_deny_all_firewall") as verify,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            supervisor.check_firewall_cleanup(args, state, pathlib.Path("/run/netns"), errors)
+        counters.assert_called_once_with(state, pathlib.Path("/run/netns"))
+        verify.assert_not_called()
+        self.assertEqual(len(errors), 1)
 
     def test_bubblewrap_start_failure_has_fixed_class_and_exit_code(self):
         result = mock.Mock(returncode=126, stdout="private output", stderr="private error")

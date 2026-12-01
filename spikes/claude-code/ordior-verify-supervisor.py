@@ -45,6 +45,8 @@ CLI_EXEC_LAUNCHER = "\n".join(
     )
 )
 TABLE = "ordior_egress"
+MODE_INTEGRATION = "integration"
+MODE_CLI_STARTUP_ONLY = "cli-startup-only"
 MOUNTED_PATHS = []
 WORK_DEADLINE = None
 CLEANUP_MODE = False
@@ -423,6 +425,76 @@ def install_initial_firewall(state, netns):
     state.firewall_installed = True
 
 
+def install_deny_all_firewall(state, netns):
+    """Block all IPv4 and IPv6 input/output in the verified isolated namespace."""
+    rules = f"""table inet {TABLE} {{
+    chain input {{
+        type filter hook input priority 0; policy drop;
+        counter drop
+    }}
+    chain forward {{
+        type filter hook forward priority 0; policy drop;
+        counter drop
+    }}
+    chain output {{
+        type filter hook output priority 0; policy drop;
+        counter drop
+    }}
+}}
+"""
+    run_nft(state, netns, ["/usr/sbin/nft", "-c", "-f", "-"], input_text=rules)
+    run_nft(state, netns, ["/usr/sbin/nft", "-f", "-"], input_text=rules)
+    state.firewall_installed = True
+
+
+def verify_deny_all_firewall(state, netns):
+    """Require the temporary inet table to contain only default-drop IP chains."""
+    result = run_nft(
+        state,
+        netns,
+        ["/usr/sbin/nft", "-j", "list", "table", "inet", TABLE],
+        capture=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise SetupError("deny-all firewall table could not be verified")
+    try:
+        document = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SetupError("deny-all firewall rules were not valid JSON") from exc
+
+    chains = {}
+    rules = {"input": [], "forward": [], "output": []}
+    for entry in document.get("nftables", []):
+        if not isinstance(entry, dict):
+            raise SetupError("deny-all firewall response had an unknown shape")
+        chain = entry.get("chain")
+        if isinstance(chain, dict) and chain.get("table") == TABLE:
+            name = chain.get("name")
+            if name not in rules or name in chains:
+                raise SetupError("deny-all firewall contains an unexpected chain")
+            chains[name] = chain
+        rule = entry.get("rule")
+        if isinstance(rule, dict) and rule.get("table") == TABLE:
+            name = rule.get("chain")
+            if name not in rules:
+                raise SetupError("deny-all firewall contains an unexpected rule")
+            rules[name].append(rule)
+
+    for name, hook in (("input", "input"), ("forward", "forward"), ("output", "output")):
+        chain = chains.get(name)
+        if not isinstance(chain, dict) or chain.get("type") != "filter" or chain.get("hook") != hook or chain.get("policy") != "drop":
+            raise SetupError("deny-all firewall chain policy is not active")
+        if len(rules[name]) != 1:
+            raise SetupError("deny-all firewall chain has an unexpected rule count")
+        expressions = rules[name][0].get("expr", [])
+        if not isinstance(expressions, list):
+            raise SetupError("deny-all firewall rule has an unknown shape")
+        verdicts = {key for expression in expressions if isinstance(expression, dict) for key in expression}
+        if "accept" in verdicts or "drop" not in verdicts:
+            raise SetupError("deny-all firewall rule does not end in drop")
+
+
 def start_slirp(netns):
     """Start the isolated userspace NAT and wait for its explicit ready signal."""
     ready_read, ready_write = os.pipe()
@@ -483,6 +555,21 @@ def prepare_resolver(runtime):
     MOUNTED_PATHS.append("/etc/resolv.conf")
     run(["/usr/bin/mount", "--bind", str(nsswitch), "/etc/nsswitch.conf"])
     MOUNTED_PATHS.append("/etc/nsswitch.conf")
+
+
+def prepare_offline_resolver(runtime):
+    """Provide empty hosts/resolver files and file-only lookup inside the sandbox."""
+    config = runtime / "config"
+    (config / "hosts").write_text("", encoding="ascii")
+    (config / "resolv.conf").write_text("", encoding="ascii")
+    (config / "nsswitch.conf").write_text("hosts: files\npasswd: files\ngroup: files\n", encoding="ascii")
+    for name in ("hosts", "resolv.conf", "nsswitch.conf"):
+        path = config / name
+        os.chown(path, 0, 0)
+        path.chmod(0o444)
+    for name in ("resolv.conf", "nsswitch.conf"):
+        run(["/usr/bin/mount", "--bind", str(config / name), "/etc/" + name])
+        MOUNTED_PATHS.append("/etc/" + name)
 
 
 def resolve_public_ipv4(netns, agent):
@@ -747,16 +834,9 @@ def verify_cli_version(netns, agent_prefix, executable, expected):
 
 def run_human_tests(args, runtime, netns):
     """Authenticate interactively and run the three isolated, bounded trials."""
-    prefix = run_reported_phase("bubblewrap_preflight", lambda: bwrap_prefix(args, runtime))
-    cli = str(pathlib.Path(args.claude_bin).resolve())
-    node = str(pathlib.Path(args.node_root).resolve() / "bin" / "node")
+    prefix, cli, node = startup_diagnostics(args, runtime, netns)
     launcher_prefix = ["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/setpriv", "--no-new-privs"]
     agent_prefix = [*launcher_prefix, *prefix]
-    run_reported_phase("bubblewrap_start", lambda: verify_bwrap_start(netns, launcher_prefix))
-    run_reported_phase("bubblewrap_sandbox_setup", lambda: verify_bwrap_sandbox_start(netns, agent_prefix))
-    version_agent_prefix = [*launcher_prefix, *with_bwrap_json_status(prefix)]
-    run_reported_phase("claude_version", lambda: verify_cli_version(netns, version_agent_prefix, cli, EXPECTED["claude"]))
-    run_reported_phase("node_version", lambda: verify_cli_version(netns, version_agent_prefix, node, EXPECTED["node"]))
     args.login_started = True
     run_reported_phase(
         "oauth_login",
@@ -796,6 +876,27 @@ def run_human_tests(args, runtime, netns):
     print("All three PermissionRequest trials passed.", flush=True)
 
 
+def startup_diagnostics(args, runtime, netns):
+    """Verify bubblewrap, its fixed sandbox command, and CLI/Node versions."""
+    prefix = run_reported_phase("bubblewrap_preflight", lambda: bwrap_prefix(args, runtime))
+    cli = str(pathlib.Path(args.claude_bin).resolve())
+    node = str(pathlib.Path(args.node_root).resolve() / "bin" / "node")
+    launcher_prefix = ["/usr/sbin/runuser", "-u", args.agent_user, "--", "/usr/bin/setpriv", "--no-new-privs"]
+    agent_prefix = [*launcher_prefix, *prefix]
+    run_reported_phase("bubblewrap_start", lambda: verify_bwrap_start(netns, launcher_prefix))
+    run_reported_phase("bubblewrap_sandbox_setup", lambda: verify_bwrap_sandbox_start(netns, agent_prefix))
+    version_agent_prefix = [*launcher_prefix, *with_bwrap_json_status(prefix)]
+    run_reported_phase("claude_version", lambda: verify_cli_version(netns, version_agent_prefix, cli, EXPECTED["claude"]))
+    run_reported_phase("node_version", lambda: verify_cli_version(netns, version_agent_prefix, node, EXPECTED["node"]))
+    return prefix, cli, node
+
+
+def run_cli_startup_tests(args, runtime, netns):
+    """Run only the fixed CLI startup checks; never authenticate or invoke the probe."""
+    startup_diagnostics(args, runtime, netns)
+    print("cli_startup: bubblewrap=true sandbox=true claude=true node=true", flush=True)
+
+
 def verify_runtime_paths(args):
     """Require the configured CLI and Node runtime roots to exist."""
     for name, path in (("Claude CLI", args.claude_bin), ("Claude runtime", args.claude_root), ("Node runtime", args.node_root)):
@@ -830,6 +931,44 @@ def prepare_network(runtime, netns, network, agent, start_nat):
     addresses = run_reported_phase("dns_resolution", lambda: resolve_public_ipv4(netns, agent))
     run_reported_phase("egress_policy", lambda: lock_down_network(network, netns, runtime, addresses))
     print(f"outer_isolation: netns_separate=true pinned_domain_count={len(addresses)} dns_closed=true", flush=True)
+
+
+def verify_offline_network(state, netns):
+    """Require loopback-only links/routes and the verified all-IP deny policy."""
+    links = run_in_netns(netns, ["/usr/sbin/ip", "-o", "link", "show"], capture=True).stdout.splitlines()
+    names = {line.split(":", 2)[1].strip().split("@", 1)[0] for line in links if ":" in line}
+    if names != {"lo"}:
+        raise SetupError("offline namespace contains an external interface")
+    for family in ("-4", "-6"):
+        routes = run_in_netns(netns, ["/usr/sbin/ip", family, "route", "show"], capture=True).stdout.splitlines()
+        if any(" dev lo" not in f" {route}" for route in routes if route.strip()):
+            raise SetupError("offline namespace contains an external route")
+    verify_deny_all_firewall(state, netns)
+
+
+def prepare_offline_network(runtime, netns, network):
+    """Set up a verified route-less namespace with all-IP drops and no resolver traffic."""
+    run_reported_phase("network_namespace_setup", lambda: create_netns(runtime, netns, network))
+    run_reported_phase("deny_all_firewall", lambda: install_deny_all_firewall(network, netns))
+    run_reported_phase(
+        "loopback_setup",
+        lambda: run_in_netns(netns, ["/usr/sbin/ip", "link", "set", "lo", "up"]),
+    )
+    run_reported_phase("offline_resolver_preparation", lambda: prepare_offline_resolver(runtime))
+    run_reported_phase("offline_network_check", lambda: verify_offline_network(network, netns))
+    print("outer_isolation: netns_separate=true ipv4_blocked=true ipv6_blocked=true dns_started=false nat_started=false", flush=True)
+
+
+def run_verification_mode(args, runtime, netns, network, start_nat):
+    """Dispatch to exactly one fixed verification path."""
+    if args.mode == MODE_CLI_STARTUP_ONLY:
+        prepare_offline_network(runtime, netns, network)
+        run_cli_startup_tests(args, runtime, netns)
+        return
+    if args.mode != MODE_INTEGRATION:
+        raise SetupError("unsupported verification mode")
+    prepare_network(runtime, netns, network, args.agent_user, start_nat)
+    run_human_tests(args, runtime, netns)
 
 
 def logout(args, runtime, netns):
@@ -872,11 +1011,37 @@ def firewall_counters(state, netns):
     return packets > 0
 
 
+def check_firewall_cleanup(args, network, netns, errors):
+    """Preserve integration counters and verify offline isolation in CLI-only mode."""
+    if not network.firewall_installed:
+        return
+    if args.mode == MODE_INTEGRATION:
+        try:
+            counters_seen = firewall_counters(network, netns)
+            print(f"outer_isolation: firewall_counters_observed={counters_seen}", flush=True)
+            if not counters_seen:
+                record_failure(
+                    errors, "firewall_counters", SetupError("temporary firewall counters were not observed")
+                )
+        except Exception as exc:
+            record_failure(errors, "firewall_counters", exc)
+        return
+    try:
+        run_reported_phase("offline_network_cleanup_check", lambda: verify_offline_network(network, netns))
+    except Exception as exc:
+        errors.append(exc)
+
+
 def main():
     global CLEANUP_MODE, WORK_DEADLINE
     parser = argparse.ArgumentParser()
     for option in ("unit", "distro-name", "agent-user", "claude-bin", "claude-root", "node-root", "binary", "expected-head", "expected-sha256"):
         parser.add_argument("--" + option, required=True)
+    parser.add_argument(
+        "--mode",
+        choices=(MODE_INTEGRATION, MODE_CLI_STARTUP_ONLY),
+        default=MODE_INTEGRATION,
+    )
     args = parser.parse_args()
     WORK_DEADLINE = time.monotonic() + 600
     if not re.fullmatch(r"ordior-issue7-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", args.unit):
@@ -913,8 +1078,7 @@ def main():
         nat_stopped = False
 
     def run_integration():
-        prepare_network(runtime, netns, network, args.agent_user, start_nat)
-        run_human_tests(args, runtime, netns)
+        run_verification_mode(args, runtime, netns, network, start_nat)
 
     def cleanup_runtime():
         nonlocal nat_stopped
@@ -926,17 +1090,7 @@ def main():
                 print("claude_auth: logged_in=false", flush=True)
             except Exception as exc:
                 record_failure(errors, "oauth_logout", exc)
-        counters_seen = False
-        if network.firewall_installed:
-            try:
-                counters_seen = firewall_counters(network, netns)
-                print(f"outer_isolation: firewall_counters_observed={counters_seen}", flush=True)
-                if not counters_seen:
-                    record_failure(
-                        errors, "firewall_counters", SetupError("temporary firewall counters were not observed")
-                    )
-            except Exception as exc:
-                record_failure(errors, "firewall_counters", exc)
+        check_firewall_cleanup(args, network, netns, errors)
         if slirp is not None:
             try:
                 os.close(slirp_exit_fd)
@@ -990,7 +1144,10 @@ def main():
     if errors:
         print("ordior-verify: result=failed", file=sys.stderr, flush=True)
         return 1
-    print("outer_isolation: cleanup=passed home_removed=true namespace_released=true nat_stopped=true", flush=True)
+    if args.mode == MODE_CLI_STARTUP_ONLY:
+        print("outer_isolation: cli_startup_cleanup=passed home_removed=true namespace_released=true nat_started=false", flush=True)
+    else:
+        print("outer_isolation: cleanup=passed home_removed=true namespace_released=true nat_stopped=true", flush=True)
     return 0
 
 

@@ -6,11 +6,14 @@ usage() {
 Usage: run-ordior-verify-outer-isolation.sh \
   --distro-name NAME --agent-user USER --claude-bin ABSOLUTE_PATH \
   --claude-root ABSOLUTE_PATH --node-root ABSOLUTE_PATH \
-  --binary ABSOLUTE_PATH --expected-head SHA --expected-sha256 HEX
+  --binary ABSOLUTE_PATH --expected-head SHA --expected-sha256 HEX \
+  [--mode integration|cli-startup-only]
 
-Human-operated WSL2 integration test. This starts one temporary systemd
-service with sudo, runs three model-backed Claude Code cases, logs out, and
-removes its temporary HOME/network namespace. It never stops or unregisters WSL.
+Human-operated WSL2 verification. The default integration mode runs three
+model-backed Claude Code cases. cli-startup-only blocks all network traffic and
+checks only bubblewrap, Claude Code, and Node.js startup. Both modes use one
+temporary systemd service and remove their temporary HOME/network namespace.
+Neither mode stops or unregisters WSL.
 USAGE
 }
 
@@ -26,6 +29,12 @@ while (($#)); do
 			values[$key]=$2
 			shift 2
 			;;
+		--mode)
+			(($# >= 2)) || fail "Missing value for $1"
+			[[ -z "${values[mode]+x}" ]] || fail 'Duplicate option: --mode'
+			values[mode]=$2
+			shift 2
+			;;
 		-h|--help) usage; exit 0 ;;
 		*) fail "Unknown option: $1" ;;
 	esac
@@ -39,6 +48,9 @@ for key in claude-bin claude-root node-root binary; do
 done
 [[ "${values[expected-head]}" =~ ^[0-9a-f]{40}$ ]] || fail '--expected-head must be a full lowercase commit SHA'
 [[ "${values[expected-sha256]}" =~ ^[0-9a-f]{64}$ ]] || fail '--expected-sha256 must be a SHA-256 digest'
+mode=${values[mode]:-integration}
+[[ "$mode" == integration || "$mode" == cli-startup-only ]] || fail '--mode must be integration or cli-startup-only'
+mode_args=(--mode "$mode")
 
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel)
@@ -132,7 +144,8 @@ sudo systemd-run \
 	--node-root "${values[node-root]}" \
 	--binary "$stage_dir/permission-probe" \
 	--expected-head "${values[expected-head]}" \
-	--expected-sha256 "${values[expected-sha256]}"
+	--expected-sha256 "${values[expected-sha256]}" \
+	"${mode_args[@]}"
 service_status=$?
 set -e
 
@@ -153,7 +166,11 @@ if [[ "$load_state" == loaded && "$tasks_current" != 0 ]]; then
 	service_status=1
 fi
 if [[ "$service_status" -ne 0 ]]; then
-	echo 'Ordior-Verify integration run failed or cleanup was not confirmed.' >&2
+	if [[ "$mode" == cli-startup-only ]]; then
+		echo 'Ordior-Verify CLI startup run failed or cleanup was not confirmed.' >&2
+	else
+		echo 'Ordior-Verify integration run failed or cleanup was not confirmed.' >&2
+	fi
 	exit "$service_status"
 fi
 echo 'Ordior-Verify temporary unit and RuntimeDirectory removal confirmed.'

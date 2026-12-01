@@ -92,9 +92,36 @@ cd spikes/claude-code
   --expected-sha256 '<prepareスクリプトが表示したSHA-256>'
 ```
 
-起動前にrunnerは、非特権でcheckoutのclean状態・head・配布バイナリのmode/hashを確認する。`WSL_DISTRO_NAME`が人間指定値と一致しない場合はsudoを呼ばず中止する。確認済みsupervisorとバイナリだけをroot所有0700の一時staging directoryへ0555でコピーし、root supervisorはその固定コピーから実行する。supervisor自身はcheckoutをgitで開かず、配布バイナリのroot所有・mode・hashを再確認する。probe binaryはAgentから読めるroot-owned RuntimeDirectory/binへ排他的に0555で複製し、bubblewrapからread-only bindする。RuntimeDirectory内の`bin`と`config`はroot所有・0755、`home`/`work`/`outside`はAgent所有・0700とする。合成`passwd`/`group`およびresolver設定はroot所有・0444で、Agent UIDがconfigやidentityファイルを変更・置換できないことを確認する。CLIとNode.jsの実行ファイルは別々の指定root配下で解決・検証し、Agent UIDから両ファイルと親pathを変更できないことを確認する。runnerはUbuntu 24.04/WSL2、systemd 255、bubblewrap 0.9.0、nftables 1.0.9、slirp4netns 1.2.1、socat 1.8.0.0、ripgrep 14.1.0、Node.js 24.22.3、Claude Code 2.1.330を確認する。専用UIDに別プロセスがないこと（`ps`の空結果status 1を許容し、曖昧な失敗は拒否）と`/dev/net/tun`を確認後、systemdの有限cgroup内で一時netnsを作る。netns内にdefault-drop firewallを先に適用してから、host loopback/DNS無効・sandbox/seccomp有効のslirp4netnsを起動する。独立netnsから4ドメインを公開DNSで解決し、公開IPv4だけを一時pinしてからDNSを閉じ、専用UID/NNP/bubblewrapで起動する。IP固定は厳密なドメインallowlistではないため、追加の通信先は自動許可せず試験を中止する。共有network namespace、共有WSL設定、既存rulesetには触れない。
+統合モードでは、起動前にrunnerが非特権でcheckoutのclean状態・head・配布バイナリのmode/hashを確認する。`WSL_DISTRO_NAME`が人間指定値と一致しない場合はsudoを呼ばず中止する。確認済みsupervisorとバイナリだけをroot所有0700の一時staging directoryへ0555でコピーし、root supervisorはその固定コピーから実行する。supervisor自身はcheckoutをgitで開かず、配布バイナリのroot所有・mode・hashを再確認する。probe binaryはAgentから読めるroot-owned RuntimeDirectory/binへ排他的に0555で複製し、bubblewrapからread-only bindする。RuntimeDirectory内の`bin`と`config`はroot所有・0755、`home`/`work`/`outside`はAgent所有・0700とする。合成`passwd`/`group`およびresolver設定はroot所有・0444で、Agent UIDがconfigやidentityファイルを変更・置換できないことを確認する。CLIとNode.jsの実行ファイルは別々の指定root配下で解決・検証し、Agent UIDから両ファイルと親pathを変更できないことを確認する。runnerはUbuntu 24.04/WSL2、systemd 255、bubblewrap 0.9.0、nftables 1.0.9、slirp4netns 1.2.1、socat 1.8.0.0、ripgrep 14.1.0、Node.js 24.22.3、Claude Code 2.1.330を確認する。専用UIDに別プロセスがないこと（`ps`の空結果status 1を許容し、曖昧な失敗は拒否）と`/dev/net/tun`を確認後、systemdの有限cgroup内で一時netnsを作る。netns内にdefault-drop firewallを先に適用してから、host loopback/DNS無効・sandbox/seccomp有効のslirp4netnsを起動する。独立netnsから4ドメインを公開DNSで解決し、公開IPv4だけを一時pinしてからDNSを閉じ、専用UID/NNP/bubblewrapで起動する。IP固定は厳密なドメインallowlistではないため、追加の通信先は自動許可せず試験を中止する。共有network namespace、共有WSL設定、既存rulesetには触れない。
 
-PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値、raw quota/error payloadは共有ログへ保存しない。runnerはartifact/account/runtime-path、fixture/probe/identity、namespace/firewall/loopback/resolver/NAT/DNS/egress、bubblewrap/version/auth/trial、logout/cleanupの各固定phase labelとstatusを表示する。CLI起動診断の失敗には固定`error_class`と、取得できた場合の数値`exit_code`だけを記録する。固定Python exec wrapperでCLIの`--version`だけを起動し、exec自体が失敗した場合だけ内部の固定markerで識別する。bubblewrap JSON statusにchild-pidがない失敗はCLI起動と断定せずnamespace/mount系として扱う。分類は`bubblewrap_start_failure`、`namespace_mount_permission_failure`、`cli_exec_failure`、`nonzero_exit`、`timeout`、`version_mismatch`、`unknown`に限定し、marker、raw stdout/stderr、例外詳細は診断ログへ含めない。quotaは固定の`BLOCKED reason=quota`とrejectedの真偽だけを記録する。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
+#### 外部通信なしのCLI起動確認
+
+通常モードと同じ一時systemd unit、root staging、専用UID、root所有RuntimeDirectoryとbubblewrap設定を使い、`--mode cli-startup-only`で明示的に実行する。モードを省略した場合は従来どおり`integration`で、認証・3試行・firewall counter条件も変わらない。CLI-onlyモードでも現行checkoutと配布binaryの検証・stagingは必要だが、Go probeは起動しない。
+
+```sh
+./run-ordior-verify-outer-isolation.sh \
+  --distro-name '<専用WSL名>' \
+  --agent-user '<Agent専用ユーザー>' \
+  --claude-bin /opt/claude/bin/claude \
+  --claude-root /opt/claude \
+  --node-root /opt/node \
+  --binary /path/to/operator-prepared/publish-directory/claude-code-issue7 \
+  --expected-head '<prepareスクリプトが表示した40桁head>' \
+  --expected-sha256 '<prepareスクリプトが表示したSHA-256>' \
+  --mode cli-startup-only
+```
+
+成功時は固定phaseでnamespace作成、deny-all firewall、offline resolver、ネットワーク確認、bubblewrap version、sandbox内`true`、Claude Code version、Node.js version、撤去前のoffline network再確認がすべて`passed`となり、最後に`cli_startup: bubblewrap=true sandbox=true claude=true node=true`と`cli_startup_cleanup=passed`を表示する。成功には一時HOME、namespace、mount、systemd unit/runtime directoryの撤去確認も必要。
+
+このモードは独立netnsのidentity確認後、inetのinput/forward/output chainをdefault dropで設定し、IPv4/IPv6両方を拒否する。lo以外のinterfaceとloopback以外のrouteがないこと、drop policyが維持されていることを確認する。DNS/NAT/slirp4netnsは起動せず、空のhosts/resolv.confと`hosts: files`のnsswitchを使う。既存認証HOMEは公開せず、空の一時HOMEを使用する。
+
+依存・artifact・専用UID・namespace・firewall・route・sandbox・version・timeout・cleanupのいずれかが失敗したら非ゼロ終了する。firewall設定の変更、sandbox外での再試行、無通信条件の緩和は行わない。実行前のWSL名確認が不一致ならsudoを呼ばず中止する。診断ログには固定phase/status/classificationと数値exit codeだけを出す。
+
+この成功が示すのは外部通信を遮断した状態でのCLI起動とversion確認だけである。統合試験、通常モードのegress counter条件、Claude Code内部sandbox、PermissionRequest Hook、認証、モデル呼び出しの成功にはならない。これらの実地確認は従来の人間実行手順で行う。
+
+#### 統合モードの認証と診断
+
+統合モードでは、PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値、raw quota/error payloadは共有ログへ保存しない。runnerはartifact/account/runtime-path、fixture/probe/identity、namespace/firewall/loopback/resolver/NAT/DNS/egress、bubblewrap/version/auth/trial、logout/cleanupの各固定phase labelとstatusを表示する。CLI起動診断の失敗には固定`error_class`と、取得できた場合の数値`exit_code`だけを記録する。固定Python exec wrapperでCLIの`--version`だけを起動し、exec自体が失敗した場合だけ内部の固定markerで識別する。bubblewrap JSON statusにchild-pidがない失敗はCLI起動と断定せずnamespace/mount系として扱う。分類は`bubblewrap_start_failure`、`namespace_mount_permission_failure`、`cli_exec_failure`、`nonzero_exit`、`timeout`、`version_mismatch`、`unknown`に限定し、marker、raw stdout/stderr、例外詳細は診断ログへ含めない。quotaは固定の`BLOCKED reason=quota`とrejectedの真偽だけを記録する。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
 
 共有WSLの`wsl.conf`、共有network namespace、既存firewallは変更しない。Ordior-Verifyは今回の作業後も保持する。WSLディストリビューションの停止・登録解除はこの手順に含めない。
 
