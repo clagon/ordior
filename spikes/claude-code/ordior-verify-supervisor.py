@@ -47,6 +47,7 @@ CLI_EXEC_LAUNCHER = "\n".join(
 TABLE = "ordior_egress"
 MODE_INTEGRATION = "integration"
 MODE_CLI_STARTUP_ONLY = "cli-startup-only"
+PROBE_SANDBOX_PATH = "/opt/ordior-probe/claude-code-issue7"
 MOUNTED_PATHS = []
 WORK_DEADLINE = None
 CLEANUP_MODE = False
@@ -692,10 +693,12 @@ def bwrap_prefix(args, runtime):
         "--symlink", "usr/bin", "/bin",
         "--dir", "/etc",
         "--dir", "/etc/ssl",
+        "--dir", "/opt",
+        "--dir", "/opt/ordior-probe",
         "--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs",
         "--ro-bind", str(cli_root), str(cli_root),
         "--ro-bind", str(node_root), str(node_root),
-        "--ro-bind", str(binary), "/usr/local/bin/claude-code-issue7",
+        "--ro-bind", str(binary), PROBE_SANDBOX_PATH,
         "--ro-bind", str(runtime / "config" / "hosts"), "/etc/hosts",
         "--ro-bind", str(runtime / "config" / "resolv.conf"), "/etc/resolv.conf",
         "--ro-bind", str(runtime / "config" / "nsswitch.conf"), "/etc/nsswitch.conf",
@@ -865,7 +868,7 @@ def run_human_tests(args, runtime, netns):
         def run_trial():
             result = run_in_netns(
                 netns,
-                [*agent_prefix, "/usr/local/bin/claude-code-issue7", "-permission-inner-sandbox-test", "-permission-expected-outcome", expected, "-cli", cli],
+                [*agent_prefix, PROBE_SANDBOX_PATH, "-permission-inner-sandbox-test", "-permission-expected-outcome", expected, "-cli", cli],
                 check=False,
                 timeout=240,
             )

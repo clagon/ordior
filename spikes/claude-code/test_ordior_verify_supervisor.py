@@ -527,6 +527,91 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         )
 
 
+class BubblewrapProbePathTest(unittest.TestCase):
+    """Keep the read-only probe mount and its execution path aligned."""
+
+    def test_probe_mountpoint_directories_precede_read_only_bind_outside_runtime_roots(self):
+        cli_root = pathlib.Path("/opt/ordior-verify-tools/cli")
+        node_root = pathlib.Path("/opt/ordior-verify-tools/node")
+        binary = pathlib.Path("/run/ordior-issue7-test/bin/permission-probe")
+        account = mock.Mock(pw_uid=1234, pw_gid=1234)
+        args = mock.Mock(
+            claude_bin=str(cli_root / "bin" / "claude"),
+            claude_root=str(cli_root),
+            node_root=str(node_root),
+            agent_user="ordior-verify",
+        )
+        with (
+            mock.patch.object(
+                supervisor,
+                "validate_runtime_paths",
+                return_value=(cli_root / "bin" / "claude", cli_root, node_root / "bin" / "node", node_root),
+            ),
+            mock.patch.object(supervisor, "validate_runtime_binary", return_value=binary),
+            mock.patch.object(supervisor, "ensure_agent_cannot_write"),
+            mock.patch.object(supervisor, "ensure_agent_can_read_execute"),
+            mock.patch.object(supervisor.pathlib.Path, "exists", return_value=True),
+            mock.patch.object(supervisor.pathlib.Path, "is_dir", return_value=True),
+            mock.patch.object(supervisor.pwd, "getpwnam", return_value=account),
+        ):
+            prefix = supervisor.bwrap_prefix(args, pathlib.Path("/run/ordior-issue7-test"))
+
+        opt_dir_index = next(
+            index
+            for index in range(len(prefix) - 1)
+            if prefix[index : index + 2] == ["--dir", "/opt"]
+        )
+        probe_dir_index = next(
+            index
+            for index in range(len(prefix) - 1)
+            if prefix[index : index + 2] == ["--dir", "/opt/ordior-probe"]
+        )
+        node_root_index = prefix.index(str(node_root))
+        probe_bind_index = prefix.index("--ro-bind", node_root_index + 1)
+        self.assertEqual(prefix[opt_dir_index + 1], "/opt")
+        self.assertEqual(prefix[probe_dir_index + 1], "/opt/ordior-probe")
+        self.assertLess(opt_dir_index, probe_dir_index)
+        self.assertLess(probe_dir_index, probe_bind_index)
+        self.assertEqual(
+            prefix[probe_bind_index + 1 : probe_bind_index + 3],
+            [str(binary), supervisor.PROBE_SANDBOX_PATH],
+        )
+        self.assertFalse(any(part.startswith("/usr/local/bin/") for part in prefix))
+        probe_path = pathlib.PurePosixPath(supervisor.PROBE_SANDBOX_PATH)
+        self.assertFalse(probe_path.is_relative_to(pathlib.PurePosixPath(cli_root)))
+        self.assertFalse(probe_path.is_relative_to(pathlib.PurePosixPath(node_root)))
+
+    def test_permission_trials_execute_the_same_path_that_bwrap_binds(self):
+        args = mock.Mock(
+            claude_bin="/opt/ordior-verify-tools/cli/bin/claude",
+            node_root="/opt/ordior-verify-tools/node",
+            agent_user="ordior-verify",
+            login_started=False,
+        )
+
+        def run_fixed_command(netns, command, **kwargs):
+            if command[-2:] == ["auth", "status"]:
+                return mock.Mock(returncode=0, stdout='{"loggedIn":true,"authMethod":"claude.ai"}')
+            return mock.Mock(returncode=0, stdout="")
+
+        with (
+            mock.patch.object(
+                supervisor,
+                "startup_diagnostics",
+                return_value=([], args.claude_bin, "/opt/ordior-verify-tools/node/bin/node"),
+            ),
+            mock.patch.object(supervisor, "run_in_netns", side_effect=run_fixed_command) as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            supervisor.run_human_tests(args, pathlib.Path("/run/runtime"), pathlib.Path("/run/netns"))
+
+        probe_commands = [call.args[1] for call in run.call_args_list if supervisor.PROBE_SANDBOX_PATH in call.args[1]]
+        self.assertEqual(len(probe_commands), 3)
+        self.assertTrue(
+            all(command[command.index(supervisor.PROBE_SANDBOX_PATH)] == supervisor.PROBE_SANDBOX_PATH for command in probe_commands)
+        )
+
+
 class VersionMatchTest(unittest.TestCase):
     """Require exact pinned versions and the expected systemd major version."""
 
