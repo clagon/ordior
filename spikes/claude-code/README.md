@@ -132,6 +132,14 @@ import os
 import signal
 import subprocess
 
+def unique_json_object(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError("duplicate JSON key")
+        record[key] = value
+    return record
+
 fd = os.memfd_create("ordior-fd-check", os.MFD_CLOEXEC)
 try:
     command = [
@@ -169,8 +177,11 @@ try:
             process.communicate()
             raise
         result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
-        records = [json.loads(line) for line in os.pread(fd, 4096, 0).decode("utf-8").splitlines()]
-    except (OSError, UnicodeError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        records = [
+            json.loads(line, object_pairs_hook=unique_json_object)
+            for line in os.pread(fd, 4096, 0).decode("utf-8").splitlines()
+        ]
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
         print("wrapper_fd=failed")
         print("child_stdout=failed")
         print("child_stderr=failed")
@@ -179,13 +190,34 @@ try:
 finally:
     os.close(fd)
 
-status_ok = (
-    len(records) == 2
-    and set(records[0]) == {"child-pid"}
-    and type(records[0]["child-pid"]) is int
-    and records[0]["child-pid"] > 0
-    and records[1] == {"exit-code": 0}
-)
+child_started = False
+child_exit_code = None
+exit_seen = False
+status_malformed = False
+for record in records:
+    if not isinstance(record, dict):
+        status_malformed = True
+        break
+    has_child_pid = "child-pid" in record
+    has_exit_code = "exit-code" in record
+    if has_child_pid and has_exit_code:
+        status_malformed = True
+        break
+    if has_child_pid:
+        value = record["child-pid"]
+        if child_started or exit_seen or type(value) is not int or value <= 0:
+            status_malformed = True
+            break
+        child_started = True
+    elif has_exit_code:
+        value = record["exit-code"]
+        if not child_started or exit_seen or type(value) is not int or not 0 <= value <= 255:
+            status_malformed = True
+            break
+        child_exit_code = value
+        exit_seen = True
+    # bubblewrap 0.9.0 permits unknown members and JSON objects for forward compatibility.
+status_ok = child_started and exit_seen and child_exit_code == 0 and not status_malformed
 print(f"wrapper_fd={'passed' if result.returncode == 0 else 'failed'}")
 print(f"child_stdout={'passed' if result.stdout == 'CLI_STDOUT_SENTINEL\n' else 'failed'}")
 print(f"child_stderr={'passed' if result.stderr == 'CLI_STDERR_SENTINEL\n' else 'failed'}")
@@ -194,7 +226,7 @@ raise SystemExit(0 if result.returncode == 0 and status_ok and result.stdout == 
 PY
 ```
 
-成功条件は4行すべてが`passed`であること。JSON値とraw stdout/stderrは共有ログへ貼らない。失敗時は結果と撤去状態を記録して停止し、自動再試行や設定変更は行わない。
+成功条件は4行すべてが`passed`であること。bubblewrap 0.9.0の仕様に合わせ、child-pidとexit-codeの存在・型・値・順序・重複を検査し、未知のJSONオブジェクトや追加メンバーは無視する。`mnt-namespace`、`net-namespace`、`pid-namespace`等のnamespace識別子はstatus metadataとして解釈せず、値もログへ出さない。JSON値とraw stdout/stderrは共有ログへ貼らない。失敗時は結果と撤去状態を記録して停止し、自動再試行や設定変更は行わない。
 
 #### 統合モードの認証と診断
 

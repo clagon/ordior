@@ -26,7 +26,8 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
 
     def test_json_status_contains_start_and_exit_records(self):
         output = (
-            '{"child-pid":17}\n'
+            '{"child-pid":17,"mnt-namespace":101,"net-namespace":102,'
+            '"pid-namespace":103}\n'
             '{"exit-code":0}\n'
         )
         child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
@@ -34,15 +35,33 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertFalse(malformed)
 
+    def test_json_status_ignores_unknown_members_and_objects(self):
+        output = (
+            '{"future-status":"before"}\n'
+            '{"child-pid":17,"mnt-namespace":101,"future-member":true}\n'
+            '{"exit-code":0,"future-member":"after"}\n'
+            '{"future-status":"after"}\n'
+        )
+        self.assertEqual(
+            supervisor.parse_bwrap_json_status(output),
+            (True, 0, False),
+        )
+
     def test_json_status_rejects_missing_malformed_duplicate_and_out_of_order_records(self):
         cases = (
             ("", False, None, False),
             ('{"child-pid":17}\n', True, None, False),
             ('{"child-pid":17}\nnot-json\n', True, None, True),
-            ('{"child-pid":17}\n{"exit-code":0}\n{"exit-code":0}\n', False, None, True),
+            ('{"child-pid":17}\n{"exit-code":0}\n{"exit-code":0}\n', True, 0, True),
+            ('{"child-pid":17}\n{"child-pid":18}\n', True, None, True),
             ('{"exit-code":0}\n{"child-pid":17}\n', False, None, True),
             ('{"child-pid":true}\n{"exit-code":0}\n', False, None, True),
-            ('{"child-pid":17,"extra":1}\n{"exit-code":0}\n', False, None, True),
+            ('{"child-pid":0}\n{"exit-code":0}\n', False, None, True),
+            ('{"child-pid":17,"exit-code":0}\n', False, None, True),
+            ('{"child-pid":17,"child-pid":18}\n', False, None, True),
+            ('{"child-pid":17}\n{"exit-code":true}\n', True, None, True),
+            ('{"child-pid":17}\n{"exit-code":256}\n', True, None, True),
+            ('{"child-pid":17}\n[]\n', True, None, True),
         )
         for output, expected_started, expected_exit, expected_malformed in cases:
             with self.subTest(output=output):

@@ -772,31 +772,47 @@ def with_bwrap_json_status(prefix, status_fd):
 
 
 def parse_bwrap_json_status(output):
-    """Validate the two bubblewrap status records without exposing their values."""
+    """Validate known bubblewrap status events without exposing their values."""
     child_started = False
     child_exit_code = None
-    lines = output.splitlines()
-    if len(lines) > 2:
-        return False, None, True
-    for index, line in enumerate(lines):
+    exit_seen = False
+
+    def reject_duplicate_keys(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError("duplicate JSON key")
+            record[key] = value
+        return record
+
+    for line in output.splitlines():
         try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
+            record = json.loads(line, object_pairs_hook=reject_duplicate_keys)
+        except (json.JSONDecodeError, ValueError):
             return child_started, child_exit_code, True
-        if not isinstance(record, dict) or len(record) != 1:
+        if not isinstance(record, dict):
             return child_started, child_exit_code, True
-        if index == 0 and set(record) == {"child-pid"}:
+
+        has_child_pid = "child-pid" in record
+        has_exit_code = "exit-code" in record
+        if has_child_pid and has_exit_code:
+            return child_started, child_exit_code, True
+        if has_child_pid:
+            if child_started or exit_seen:
+                return child_started, child_exit_code, True
             value = record["child-pid"]
             if type(value) is not int or value <= 0:
                 return child_started, child_exit_code, True
             child_started = True
-        elif index == 1 and set(record) == {"exit-code"} and child_started:
+        elif has_exit_code:
+            if not child_started or exit_seen:
+                return child_started, child_exit_code, True
             value = record["exit-code"]
             if type(value) is not int or not 0 <= value <= 255:
                 return child_started, child_exit_code, True
             child_exit_code = value
-        else:
-            return child_started, child_exit_code, True
+            exit_seen = True
+        # Unknown objects and members are forward-compatible per bwrap's JSON status contract.
     return child_started, child_exit_code, False
 
 
