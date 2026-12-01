@@ -108,7 +108,12 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         netns = pathlib.Path("/run/netns")
         prefix = ["/usr/bin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
                   "/usr/bin/bwrap", "--"]
-        cases = ("", "not-json\n", '{"child-pid":17}\n{"exit-code":0}\nextra\n')
+        cases = (
+            "",
+            "not-json\n",
+            '{"child-pid":17}\n',
+            '{"child-pid":17}\n{"exit-code":0}\nextra\n',
+        )
         for status_output in cases:
             status_fds = []
 
@@ -138,6 +143,7 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
         status_fds = []
 
         def run_until_timeout(*_args, pass_fds=(), **_kwargs):
+            self.assertTrue(_kwargs.get("kill_process_group"))
             status_fds.extend(pass_fds)
             try:
                 return supervisor.run(
@@ -178,6 +184,28 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
                 time.sleep(0.01)
             else:
                 self.fail("timed-out command process group still has a live process")
+
+    def test_version_check_rejects_exit_code_mismatch_and_closes_status_fd(self):
+        netns = pathlib.Path("/run/netns")
+        prefix = ["/usr/bin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
+                  "/usr/bin/bwrap", "--"]
+        status_fds = []
+
+        def run_with_mismatched_exit(*_args, pass_fds=(), **kwargs):
+            self.assertTrue(kwargs.get("kill_process_group"))
+            status_fds.extend(pass_fds)
+            os.write(pass_fds[0], b'{"child-pid":17}\n{"exit-code":0}\n')
+            return subprocess.CompletedProcess(
+                args=["fixed"], returncode=1, stdout="2.1.330 (Claude Code)\n", stderr=""
+            )
+
+        with mock.patch.object(supervisor, "run_in_netns", side_effect=run_with_mismatched_exit):
+            with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                supervisor.verify_cli_version(netns, prefix, "/fixed/claude", "2.1.330")
+        self.assertEqual(caught.exception.error_class, "unknown")
+        self.assertEqual(len(status_fds), 1)
+        with self.assertRaises(OSError):
+            os.fstat(status_fds[0])
 
     def test_cli_launcher_attempts_only_the_fixed_version_command(self):
         self.assertIn("os.execv(sys.argv[1], sys.argv[1:])", supervisor.CLI_EXEC_LAUNCHER)

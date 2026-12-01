@@ -129,6 +129,7 @@ cd spikes/claude-code
 sudo /usr/bin/python3 - <<'PY'
 import json
 import os
+import signal
 import subprocess
 
 fd = os.memfd_create("ordior-fd-check", os.MFD_CLOEXEC)
@@ -150,7 +151,24 @@ try:
     try:
         if fd <= 2:
             raise OSError
-        result = subprocess.run(command, pass_fds=(fd,), capture_output=True, text=True, timeout=10, check=False)
+        process = subprocess.Popen(
+            command,
+            pass_fds=(fd,),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         records = [json.loads(line) for line in os.pread(fd, 4096, 0).decode("utf-8").splitlines()]
     except (OSError, UnicodeError, json.JSONDecodeError, subprocess.TimeoutExpired):
         print("wrapper_fd=failed")
