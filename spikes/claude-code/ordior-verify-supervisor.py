@@ -11,6 +11,7 @@ import platform
 import pwd
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -88,22 +89,52 @@ class NetworkNamespaceState:
         self.firewall_installed = False
 
 
-def run(command, *, input_text=None, check=True, capture=False, timeout=30):
+def run(command, *, input_text=None, check=True, capture=False, timeout=30, pass_fds=(), kill_process_group=False):
     """Run one fixed argument vector and keep command output out of logs."""
     if WORK_DEADLINE is not None and not CLEANUP_MODE:
         remaining = WORK_DEADLINE - time.monotonic()
         if remaining <= 0:
             raise SetupError("600-second work budget exhausted; cleanup reserve remains")
         timeout = min(timeout, remaining)
-    result = subprocess.run(
-        command,
-        input=input_text,
-        text=True,
-        check=False,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        timeout=timeout,
-    )
+    if kill_process_group:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            text=True,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            pass_fds=pass_fds,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                process.kill()
+                process.wait()
+                if process.stdout is not None:
+                    process.stdout.close()
+                if process.stderr is not None:
+                    process.stderr.close()
+                raise
+            process.communicate()
+            raise
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    else:
+        result = subprocess.run(
+            command,
+            input=input_text,
+            text=True,
+            check=False,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            timeout=timeout,
+            pass_fds=pass_fds,
+        )
     if check and result.returncode != 0:
         raise SetupError(f"command failed: {pathlib.Path(command[0]).name} (status {result.returncode})")
     return result
@@ -348,7 +379,7 @@ def validate_runtime_binary(binary, runtime, uid=0, gid=0):
     return binary
 
 
-def run_in_netns(netns, command, *, input_text=None, check=True, capture=False, timeout=30):
+def run_in_netns(netns, command, *, input_text=None, check=True, capture=False, timeout=30, pass_fds=(), kill_process_group=False):
     """Run one fixed command in this temporary network namespace."""
     return run(
         ["/usr/bin/nsenter", f"--net={netns}", "--", *command],
@@ -356,6 +387,8 @@ def run_in_netns(netns, command, *, input_text=None, check=True, capture=False, 
         check=check,
         capture=capture,
         timeout=timeout,
+        pass_fds=pass_fds,
+        kill_process_group=kill_process_group,
     )
 
 
@@ -726,43 +759,45 @@ def bwrap_prefix(args, runtime):
     ]
 
 
-def with_bwrap_json_status(prefix):
-    """Ask bubblewrap to report sandbox startup and child exit as JSON on stdout."""
+def with_bwrap_json_status(prefix, status_fd):
+    """Send bubblewrap status to a dedicated descriptor without consuming stdout."""
     try:
-        separator = prefix.index("--")
+        bwrap = prefix.index("/usr/bin/bwrap")
+        separator = prefix.index("--", bwrap + 1)
     except ValueError as exc:
         raise DiagnosticFailure("unknown") from exc
-    return [*prefix[:separator], "--json-status-fd", "1", *prefix[separator:]]
+    if not isinstance(status_fd, int) or status_fd <= 2:
+        raise DiagnosticFailure("unknown")
+    return [*prefix[:separator], "--json-status-fd", str(status_fd), *prefix[separator:]]
 
 
 def parse_bwrap_json_status(output):
-    """Separate bubblewrap JSON status records from the fixed version output."""
+    """Validate the two bubblewrap status records without exposing their values."""
     child_started = False
     child_exit_code = None
-    malformed = False
-    child_output = []
-    for line in output.splitlines():
+    lines = output.splitlines()
+    if len(lines) > 2:
+        return False, None, True
+    for index, line in enumerate(lines):
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
-            child_output.append(line)
-            continue
-        if not isinstance(record, dict) or not ({"child-pid", "exit-code"} & record.keys()):
-            child_output.append(line)
-            continue
-        if "child-pid" in record:
+            return child_started, child_exit_code, True
+        if not isinstance(record, dict) or len(record) != 1:
+            return child_started, child_exit_code, True
+        if index == 0 and set(record) == {"child-pid"}:
             value = record["child-pid"]
-            if not isinstance(value, int) or value < 0 or child_started or child_exit_code is not None:
-                malformed = True
-            else:
-                child_started = True
-        if "exit-code" in record:
+            if type(value) is not int or value <= 0:
+                return child_started, child_exit_code, True
+            child_started = True
+        elif index == 1 and set(record) == {"exit-code"} and child_started:
             value = record["exit-code"]
-            if not isinstance(value, int) or not 0 <= value <= 255 or not child_started or child_exit_code is not None:
-                malformed = True
-            else:
-                child_exit_code = value
-    return "\n".join(child_output), child_started, child_exit_code, malformed
+            if type(value) is not int or not 0 <= value <= 255:
+                return child_started, child_exit_code, True
+            child_exit_code = value
+        else:
+            return child_started, child_exit_code, True
+    return child_started, child_exit_code, False
 
 
 def verify_bwrap_start(netns, launcher_prefix):
@@ -805,20 +840,37 @@ def verify_bwrap_sandbox_start(netns, agent_prefix):
 
 def verify_cli_version(netns, agent_prefix, executable, expected):
     """Run a fixed version command and classify launch, exit, timeout, or mismatch."""
+    status_fd = None
     try:
+        status_fd = os.memfd_create("ordior-bwrap-status", os.MFD_CLOEXEC)
+        if status_fd <= 2:
+            raise OSError("status descriptor overlaps standard streams")
+        command_prefix = with_bwrap_json_status(agent_prefix, status_fd)
         result = run_in_netns(
             netns,
-            [*agent_prefix, "/usr/bin/python3", "-c", CLI_EXEC_LAUNCHER, executable, "--version"],
+            [*command_prefix, "/usr/bin/python3", "-c", CLI_EXEC_LAUNCHER, executable, "--version"],
             check=False,
             capture=True,
             timeout=30,
+            pass_fds=(status_fd,),
+            kill_process_group=True,
         )
+        status_bytes = os.pread(status_fd, 4097, 0)
+        if len(status_bytes) > 4096:
+            raise DiagnosticFailure("unknown")
+        try:
+            status_output = status_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise DiagnosticFailure("unknown") from exc
     except subprocess.TimeoutExpired as exc:
         raise DiagnosticFailure("timeout") from exc
     except OSError as exc:
         raise DiagnosticFailure("unknown") from exc
+    finally:
+        if status_fd is not None:
+            os.close(status_fd)
 
-    child_output, child_started, child_exit_code, malformed = parse_bwrap_json_status(result.stdout)
+    child_started, child_exit_code, malformed = parse_bwrap_json_status(status_output)
     if malformed:
         raise DiagnosticFailure("unknown")
     if not child_started:
@@ -831,7 +883,7 @@ def verify_cli_version(netns, agent_prefix, executable, expected):
         raise DiagnosticFailure("cli_exec_failure", child_exit_code)
     if child_exit_code != 0:
         raise DiagnosticFailure("nonzero_exit", child_exit_code)
-    if not version_matches(child_output + result.stderr, expected):
+    if not version_matches(result.stdout + result.stderr, expected):
         raise DiagnosticFailure("version_mismatch", 0)
 
 
@@ -888,7 +940,7 @@ def startup_diagnostics(args, runtime, netns):
     agent_prefix = [*launcher_prefix, *prefix]
     run_reported_phase("bubblewrap_start", lambda: verify_bwrap_start(netns, launcher_prefix))
     run_reported_phase("bubblewrap_sandbox_setup", lambda: verify_bwrap_sandbox_start(netns, agent_prefix))
-    version_agent_prefix = [*launcher_prefix, *with_bwrap_json_status(prefix)]
+    version_agent_prefix = [*launcher_prefix, *prefix]
     run_reported_phase("claude_version", lambda: verify_cli_version(netns, version_agent_prefix, cli, EXPECTED["claude"]))
     run_reported_phase("node_version", lambda: verify_cli_version(netns, version_agent_prefix, node, EXPECTED["node"]))
     return prefix, cli, node

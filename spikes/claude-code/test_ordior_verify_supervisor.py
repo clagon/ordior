@@ -8,6 +8,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest import mock
@@ -23,24 +24,160 @@ spec.loader.exec_module(supervisor)
 class StartupDiagnosticClassificationTest(unittest.TestCase):
     """Keep CLI startup error classes bounded and distinguishable."""
 
-    def test_json_status_separates_child_version_output(self):
+    def test_json_status_contains_start_and_exit_records(self):
         output = (
             '{"child-pid":17}\n'
-            "2.1.330 (Claude Code)\n"
             '{"exit-code":0}\n'
         )
-        child_output, child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
-        self.assertEqual(child_output, "2.1.330 (Claude Code)")
+        child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
         self.assertTrue(child_started)
         self.assertEqual(exit_code, 0)
         self.assertFalse(malformed)
 
-    def test_json_status_rejects_duplicate_or_out_of_order_records(self):
-        output = '{"exit-code":0}\n{"child-pid":17}\n'
-        _, child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
-        self.assertTrue(child_started)
-        self.assertIsNone(exit_code)
-        self.assertTrue(malformed)
+    def test_json_status_rejects_missing_malformed_duplicate_and_out_of_order_records(self):
+        cases = (
+            ("", False, None, False),
+            ('{"child-pid":17}\n', True, None, False),
+            ('{"child-pid":17}\nnot-json\n', True, None, True),
+            ('{"child-pid":17}\n{"exit-code":0}\n{"exit-code":0}\n', False, None, True),
+            ('{"exit-code":0}\n{"child-pid":17}\n', False, None, True),
+            ('{"child-pid":true}\n{"exit-code":0}\n', False, None, True),
+            ('{"child-pid":17,"extra":1}\n{"exit-code":0}\n', False, None, True),
+        )
+        for output, expected_started, expected_exit, expected_malformed in cases:
+            with self.subTest(output=output):
+                child_started, exit_code, malformed = supervisor.parse_bwrap_json_status(output)
+                self.assertEqual(child_started, expected_started)
+                self.assertEqual(exit_code, expected_exit)
+                self.assertEqual(malformed, expected_malformed)
+
+    def test_json_status_fd_is_inserted_before_bwrap_separator_after_wrappers(self):
+        prefix = [
+            "/usr/sbin/runuser", "-u", "agent", "--",
+            "/usr/bin/setpriv", "--no-new-privs", "/usr/bin/bwrap",
+            "--ro-bind", "/usr", "/usr", "--",
+        ]
+        self.assertEqual(
+            supervisor.with_bwrap_json_status(prefix, 17),
+            [
+                "/usr/sbin/runuser", "-u", "agent", "--",
+                "/usr/bin/setpriv", "--no-new-privs", "/usr/bin/bwrap",
+                "--ro-bind", "/usr", "/usr", "--json-status-fd", "17", "--",
+            ],
+        )
+
+    def test_status_fd_close_in_child_preserves_captured_stdout_and_stderr(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = pathlib.Path(temporary) / "fake-bwrap.py"
+            executable.write_text(
+                "import os, sys\n"
+                "fd = int(sys.argv[1])\n"
+                "os.write(fd, b'{\\\"child-pid\\\":17}\\n')\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    os.close(fd)\n"
+                "    os.write(1, b'CLI_STDOUT_SENTINEL\\n')\n"
+                "    os.write(2, b'CLI_STDERR_SENTINEL\\n')\n"
+                "    os._exit(0)\n"
+                "_, status = os.waitpid(pid, 0)\n"
+                "os.write(fd, b'{\\\"exit-code\\\":%d}\\n' % os.waitstatus_to_exitcode(status))\n"
+                "sys.exit(os.waitstatus_to_exitcode(status))\n",
+                encoding="ascii",
+            )
+            status_fd = os.memfd_create("ordior-test-status", os.MFD_CLOEXEC)
+            try:
+                result = supervisor.run(
+                    [sys.executable, str(executable), str(status_fd)],
+                    capture=True,
+                    pass_fds=(status_fd,),
+                    timeout=5,
+                )
+                status_output = os.pread(status_fd, 4096, 0).decode("utf-8")
+            finally:
+                os.close(status_fd)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "CLI_STDOUT_SENTINEL\n")
+        self.assertEqual(result.stderr, "CLI_STDERR_SENTINEL\n")
+        self.assertEqual(
+            supervisor.parse_bwrap_json_status(status_output),
+            (True, 0, False),
+        )
+
+    def test_version_check_rejects_missing_or_malformed_status_and_closes_fd(self):
+        netns = pathlib.Path("/run/netns")
+        prefix = ["/usr/bin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
+                  "/usr/bin/bwrap", "--"]
+        cases = ("", "not-json\n", '{"child-pid":17}\n{"exit-code":0}\nextra\n')
+        for status_output in cases:
+            status_fds = []
+
+            def run_with_status(*_args, pass_fds=(), **_kwargs):
+                status_fds.extend(pass_fds)
+                if status_output:
+                    os.write(pass_fds[0], status_output.encode("ascii"))
+                return subprocess.CompletedProcess(
+                    args=["fixed"], returncode=0, stdout="2.1.330 (Claude Code)\n", stderr=""
+                )
+
+            with self.subTest(status_output=status_output), mock.patch.object(
+                supervisor, "run_in_netns", side_effect=run_with_status
+            ):
+                with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                    supervisor.verify_cli_version(netns, prefix, "/fixed/claude", "2.1.330")
+                self.assertIn(caught.exception.error_class, {"unknown"})
+            self.assertEqual(len(status_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(status_fds[0])
+
+    def test_version_check_timeout_kills_child_and_closes_status_fd(self):
+        netns = pathlib.Path("/run/netns")
+        prefix = ["/usr/bin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
+                  "/usr/bin/bwrap", "--"]
+        child_pids = []
+        status_fds = []
+
+        def run_until_timeout(*_args, pass_fds=(), **_kwargs):
+            status_fds.extend(pass_fds)
+            try:
+                return supervisor.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os,subprocess,sys,time; child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(10)']); print(os.getpid(),child.pid,flush=True); time.sleep(10)",
+                    ],
+                    capture=True,
+                    timeout=0.1,
+                    pass_fds=pass_fds,
+                    kill_process_group=True,
+                )
+            except subprocess.TimeoutExpired as exc:
+                output = exc.stdout or b""
+                if isinstance(output, str):
+                    output = output.encode("utf-8")
+                child_pids.extend(int(pid) for pid in output.splitlines()[0].split())
+                raise
+
+        with mock.patch.object(supervisor, "run_in_netns", side_effect=run_until_timeout):
+            with self.assertRaises(supervisor.DiagnosticFailure) as caught:
+                supervisor.verify_cli_version(netns, prefix, "/fixed/claude", "2.1.330")
+        self.assertEqual(caught.exception.error_class, "timeout")
+        self.assertEqual(len(status_fds), 1)
+        with self.assertRaises(OSError):
+            os.fstat(status_fds[0])
+        self.assertEqual(len(child_pids), 2)
+        for pid in child_pids:
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                stat_path = pathlib.Path(f"/proc/{pid}/stat")
+                if not stat_path.exists():
+                    break
+                state = stat_path.read_text().rsplit(")", 1)[1].split()[0]
+                if state == "Z":
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("timed-out command process group still has a live process")
 
     def test_cli_launcher_attempts_only_the_fixed_version_command(self):
         self.assertIn("os.execv(sys.argv[1], sys.argv[1:])", supervisor.CLI_EXEC_LAUNCHER)
@@ -445,7 +582,12 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
 
     def test_cli_exec_failure_nonzero_timeout_and_version_mismatch_are_distinct(self):
         netns = pathlib.Path("/run/netns")
-        command = (["runuser", "bwrap"], "/opt/claude/bin/claude", "2.1.330")
+        command = (
+            ["/usr/sbin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
+             "/usr/bin/bwrap", "--"],
+            "/opt/claude/bin/claude",
+            "2.1.330",
+        )
         cases = (
             (
                 mock.Mock(returncode=126, stdout="", stderr="private"),
@@ -455,7 +597,7 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
             (
                 mock.Mock(
                     returncode=125,
-                    stdout='{"child-pid":17}\n{"exit-code":125}\n',
+                    stdout="",
                     stderr=f"{supervisor.CLI_EXEC_FAILURE_MARKER}\n",
                 ),
                 "cli_exec_failure",
@@ -464,7 +606,7 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
             (
                 mock.Mock(
                     returncode=23,
-                    stdout='{"child-pid":17}\n{"exit-code":23}\n',
+                    stdout="",
                     stderr="private",
                 ),
                 "nonzero_exit",
@@ -473,7 +615,7 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
             (
                 mock.Mock(
                     returncode=0,
-                    stdout='{"child-pid":17}\n2.1.999 (Claude Code)\n{"exit-code":0}\n',
+                    stdout="2.1.999 (Claude Code)\n",
                     stderr="private",
                 ),
                 "version_mismatch",
@@ -482,7 +624,7 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
             (
                 mock.Mock(
                     returncode=0,
-                    stdout='{"child-pid":17}\n2.1.330 (Claude Code)\n{"exit-code":0}\n',
+                    stdout="2.1.330 (Claude Code)\n",
                     stderr="",
                 ),
                 None,
@@ -490,8 +632,22 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
             ),
         )
         for result, expected_class, exit_code in cases:
+            status_fds = []
+            status_output = (
+                ""
+                if expected_class == "namespace_mount_permission_failure"
+                else '{"child-pid":17}\n{"exit-code":%d}\n' % result.returncode
+            )
+
+            def run_with_status(*_args, pass_fds=(), **_kwargs):
+                self.assertEqual(len(pass_fds), 1)
+                status_fds.extend(pass_fds)
+                if status_output:
+                    os.write(pass_fds[0], status_output.encode("ascii"))
+                return result
+
             with self.subTest(expected_class=expected_class), mock.patch.object(
-                supervisor, "run_in_netns", return_value=result
+                supervisor, "run_in_netns", side_effect=run_with_status
             ):
                 if expected_class is None:
                     supervisor.verify_cli_version(netns, *command)
@@ -500,16 +656,24 @@ class StartupDiagnosticClassificationTest(unittest.TestCase):
                         supervisor.verify_cli_version(netns, *command)
                     self.assertEqual(caught.exception.error_class, expected_class)
                     self.assertEqual(caught.exception.exit_code, exit_code)
+            self.assertEqual(len(status_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(status_fds[0])
 
-        with mock.patch.object(
-            supervisor,
-            "run_in_netns",
-            side_effect=subprocess.TimeoutExpired("fixed command", 30),
-        ):
+        timeout_fds = []
+
+        def timeout_with_status(*_args, pass_fds=(), **_kwargs):
+            timeout_fds.extend(pass_fds)
+            raise subprocess.TimeoutExpired("fixed command", 30)
+
+        with mock.patch.object(supervisor, "run_in_netns", side_effect=timeout_with_status):
             with self.assertRaises(supervisor.DiagnosticFailure) as caught:
                 supervisor.verify_cli_version(netns, *command)
         self.assertEqual(caught.exception.error_class, "timeout")
         self.assertIsNone(caught.exception.exit_code)
+        self.assertEqual(len(timeout_fds), 1)
+        with self.assertRaises(OSError):
+            os.fstat(timeout_fds[0])
 
     def test_phase_log_contains_only_fixed_class_and_status(self):
         stdout = io.StringIO()
@@ -832,7 +996,7 @@ class StartupPreflightTest(unittest.TestCase):
         cli_version.assert_called_once_with(
             pathlib.Path("/run/fixed-netns"),
             ["/usr/sbin/runuser", "-u", "agent", "--", "/usr/bin/setpriv", "--no-new-privs",
-             "/usr/bin/bwrap", "--json-status-fd", "1", "--"],
+             "/usr/bin/bwrap", "--"],
             "/fixed/claude",
             supervisor.EXPECTED["claude"],
         )

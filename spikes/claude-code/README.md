@@ -119,6 +119,65 @@ cd spikes/claude-code
 
 この成功が示すのは外部通信を遮断した状態でのCLI起動とversion確認だけである。統合試験、通常モードのegress counter条件、Claude Code内部sandbox、PermissionRequest Hook、認証、モデル呼び出しの成功にはならない。これらの実地確認は従来の人間実行手順で行う。
 
+#### bubblewrap status FDとCLI出力の分離
+
+人間によるbubblewrap 0.9.0の最小再現では、`--json-status-fd 1`でJSON child-pidを取得できた一方、子プロセスの`printf`は`Bad file descriptor`となり、stdout markerが出なかった。`--json-status-fd 3`ではJSON statusとstdout markerを取得でき、終了コード0になった。runnerはstatus JSON用の専用memfdを作成し、実FD番号を`pass_fds`で渡す。seek可能なmemfdから終了後に読むため、status pipeの満杯待ちによるデッドロックは起きない。timeout時はCLI確認のprocess group全体を終了してから待機し、memfdを閉じる。stdout/stderrは従来どおり別々に捕捉し、status JSONは別FDで厳密に検査する。PID等のstatus値やraw出力は診断ログへ出さない。
+
+次の実wrapper列の継承確認は人間が専用WSL上で行う。以下はsudoで一時的にroot権限を得て、`nsenter`、`runuser`、`setpriv`、bubblewrap間のFD継承だけを確認する手順である。固定Python markerのみを使い、Claude CLI・認証・外部通信・モデル呼び出し・Issue 7 runnerは使わない。`nsenter`は現在のnetnsに入るだけで、共有netns設定を変更しない。bubblewrap内では独立netnsを作る。namespace/mountの起動に失敗したら中止し、条件を緩めない。
+
+```sh
+sudo /usr/bin/python3 - <<'PY'
+import json
+import os
+import subprocess
+
+fd = os.memfd_create("ordior-fd-check", os.MFD_CLOEXEC)
+try:
+    command = [
+        "/usr/bin/nsenter", "--net=/proc/self/ns/net", "--",
+        "/usr/sbin/runuser", "-u", "ordior-verify", "--",
+        "/usr/bin/setpriv", "--no-new-privs",
+        "/usr/bin/bwrap",
+        "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/lib64", "/lib64",
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        "--json-status-fd", str(fd), "--",
+        "/usr/bin/python3", "-c",
+        "import sys; print('CLI_STDOUT_SENTINEL'); print('CLI_STDERR_SENTINEL', file=sys.stderr)",
+    ]
+    try:
+        if fd <= 2:
+            raise OSError
+        result = subprocess.run(command, pass_fds=(fd,), capture_output=True, text=True, timeout=10, check=False)
+        records = [json.loads(line) for line in os.pread(fd, 4096, 0).decode("utf-8").splitlines()]
+    except (OSError, UnicodeError, json.JSONDecodeError, subprocess.TimeoutExpired):
+        print("wrapper_fd=failed")
+        print("child_stdout=failed")
+        print("child_stderr=failed")
+        print("child_status=failed")
+        raise SystemExit(1)
+finally:
+    os.close(fd)
+
+status_ok = (
+    len(records) == 2
+    and set(records[0]) == {"child-pid"}
+    and type(records[0]["child-pid"]) is int
+    and records[0]["child-pid"] > 0
+    and records[1] == {"exit-code": 0}
+)
+print(f"wrapper_fd={'passed' if result.returncode == 0 else 'failed'}")
+print(f"child_stdout={'passed' if result.stdout == 'CLI_STDOUT_SENTINEL\n' else 'failed'}")
+print(f"child_stderr={'passed' if result.stderr == 'CLI_STDERR_SENTINEL\n' else 'failed'}")
+print(f"child_status={'passed' if status_ok else 'failed'}")
+raise SystemExit(0 if result.returncode == 0 and status_ok and result.stdout == "CLI_STDOUT_SENTINEL\n" and result.stderr == "CLI_STDERR_SENTINEL\n" else 1)
+PY
+```
+
+成功条件は4行すべてが`passed`であること。JSON値とraw stdout/stderrは共有ログへ貼らない。失敗時は結果と撤去状態を記録して停止し、自動再試行や設定変更は行わない。
+
 #### 統合モードの認証と診断
 
 統合モードでは、PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値、raw quota/error payloadは共有ログへ保存しない。runnerはartifact/account/runtime-path、fixture/probe/identity、namespace/firewall/loopback/resolver/NAT/DNS/egress、bubblewrap/version/auth/trial、logout/cleanupの各固定phase labelとstatusを表示する。CLI起動診断の失敗には固定`error_class`と、取得できた場合の数値`exit_code`だけを記録する。固定Python exec wrapperでCLIの`--version`だけを起動し、exec自体が失敗した場合だけ内部の固定markerで識別する。bubblewrap JSON statusにchild-pidがない失敗はCLI起動と断定せずnamespace/mount系として扱う。分類は`bubblewrap_start_failure`、`namespace_mount_permission_failure`、`cli_exec_failure`、`nonzero_exit`、`timeout`、`version_mismatch`、`unknown`に限定し、marker、raw stdout/stderr、例外詳細は診断ログへ含めない。quotaは固定の`BLOCKED reason=quota`とrejectedの真偽だけを記録する。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
