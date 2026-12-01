@@ -598,7 +598,11 @@ class BubblewrapProbePathTest(unittest.TestCase):
             mock.patch.object(
                 supervisor,
                 "startup_diagnostics",
-                return_value=([], args.claude_bin, "/opt/ordior-verify-tools/node/bin/node"),
+                return_value=(
+                    ["/usr/bin/bwrap", "--"],
+                    args.claude_bin,
+                    "/opt/ordior-verify-tools/node/bin/node",
+                ),
             ),
             mock.patch.object(supervisor, "run_in_netns", side_effect=run_fixed_command) as run,
             redirect_stdout(io.StringIO()),
@@ -607,9 +611,10 @@ class BubblewrapProbePathTest(unittest.TestCase):
 
         probe_commands = [call.args[1] for call in run.call_args_list if supervisor.PROBE_SANDBOX_PATH in call.args[1]]
         self.assertEqual(len(probe_commands), 3)
-        self.assertTrue(
-            all(command[command.index(supervisor.PROBE_SANDBOX_PATH)] == supervisor.PROBE_SANDBOX_PATH for command in probe_commands)
-        )
+        for command in probe_commands:
+            bwrap_index = command.index("/usr/bin/bwrap")
+            self.assertEqual(command[bwrap_index + 1], "--")
+            self.assertEqual(command[bwrap_index + 2], supervisor.PROBE_SANDBOX_PATH)
 
 
 class VersionMatchTest(unittest.TestCase):
