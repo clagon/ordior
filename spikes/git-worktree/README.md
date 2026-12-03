@@ -14,8 +14,8 @@ Linux上でPython 3、Git、bubblewrapが既に利用可能な場合、repositor
 
 - linked worktreeの作業ファイルとHEAD/admin directoryは別だが、common directory、config、objects、refs、hooksは共有される。
 - 第二worktreeの作業パスをbindしないsandboxでも、そのworktreeでcommitした合成markerを共有object database経由で読むことができる。直接のパスアクセスとは別の経路である。
-- local bare repositoryから作成した独立cloneは別metadataを持つが、clone時に取得したdesign branchのobjectは読める。cloneはmetadata共有を切る候補であり、取得済み内容そのものの機密分離を意味しない。
-- read-only review viewではGit statusと共有objectの読取り、sandbox内一時領域への書込みができ、review worktreeへの書込みは拒否される。
+- local bare repositoryから作成した独立cloneは `--no-hardlinks` を指定し、object databaseのパスに加えてobject fileのdevice/inode集合に物理共有がないことを確認する。それでもclone時に取得したdesign branchのobjectは読めるため、独立cloneは取得済み内容そのものの機密分離を意味しない。
+- read-only review viewではGit statusと共有objectの読取り、sandbox内一時領域への書込みができ、review worktreeへの書込みは拒否される。拒否を確認した実際の書込み対象パスが存在しないこともホスト側で確認する。
 - common metadataをread-onlyにすると、通常のGit更新に必要なobject書込みが拒否される。writeを許可した試験では合成pre-commit hookが実行され、共有metadataへmarkerを書ける一方、bindしていない別worktreeの作業ファイルには書けない。
 - 同一branchを競合して追加した場合のGitのロック結果、activeな合成`index.lock`中のadd拒否とlock保持、locked worktreeのremove拒否、プロセス終了後もstaged差分が再読込できること、未コミット差分があるworktreeのremove拒否と差分保持を確認する。
 
@@ -25,7 +25,9 @@ Linux上でPython 3、Git、bubblewrapが既に利用可能な場合、repositor
 
 全テストが通る場合でも、判定できるのは上記の局所的な境界だけである。bubblewrapがない、user/network namespaceを作れない、またはbubblewrap mountが失敗した場合は、その隔離項目を**未実施**とし、ローカルGit結果で代用しない。namespaceやmountを弱めて再試行しない。
 
-tearDownは自分が作った `/tmp/ordior-issue8-*` 内だけを確認する。worktree lock、Git `*.lock`、未コミット差分がある場合はfixture全体を削除せず保持し、`fixture_cleanup=retained_locked_or_dirty`を出す。テストはactiveな合成lockのowner終了後に、そのテスト自身が作成したlockだけを明示的に撤去する。Gitの強制削除、active lockの削除、差分の破棄による自動回収はしない。保持されたfixtureは人間が内容を確認してから撤去する。
+tearDownは自分が作った `/tmp/ordior-issue8-*` の直下に限って確認・削除する。初期化途中で必須fixtureが揃わない場合、Git状態の取得失敗、root外を指すworktreeやGit metadata参照、symlink、理由付き・理由なしのworktree lock、Git `*.lock`、seed/clone/independent clone/worktreeの未コミット差分がある場合はfixture全体を削除せず保持する。cleanupを保留した場合は `fixture_cleanup=retained path=<fixtureの絶対パス>` を出す。削除成功はrootが実際に消えたことを確認してから `fixture_cleanup=removed` と報告する。初期化途中でGit状態を確認できない場合も削除せず保持する。
+
+テストはactiveな合成lockのowner終了後に、そのテスト自身が作成したlockだけを明示的に撤去する。Gitの強制削除、active lockの削除、差分の破棄による自動回収はしない。保持されたfixtureは表示された個別パスの内容を人間が確認してから撤去する。
 
 ## 未確認と後続判断
 

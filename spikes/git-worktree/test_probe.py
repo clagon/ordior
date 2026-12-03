@@ -2,12 +2,14 @@ import os
 import shutil
 import sys
 import subprocess
+import stat
 import tempfile
 import time
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import probe
 
@@ -20,10 +22,20 @@ class GitWorktreeIsolationTests(unittest.TestCase):
         self.fixture = probe.prepare_fixture(self.root)
 
     def cleanup_fixture(self):
-        if probe.fixture_is_safe_to_remove(self.root / "home", self.root / "clone"):
-            shutil.rmtree(self.root)
+        if not (self.root.exists() or self.root.is_symlink()):
+            print("fixture_cleanup=already_absent", file=sys.stderr)
+        elif probe.fixture_is_safe_to_remove(self.root):
+            try:
+                shutil.rmtree(self.root)
+            except OSError:
+                print(f"fixture_cleanup=incomplete path={self.root}", file=sys.stderr)
+            else:
+                if self.root.exists() or self.root.is_symlink():
+                    print(f"fixture_cleanup=incomplete path={self.root}", file=sys.stderr)
+                else:
+                    print("fixture_cleanup=removed", file=sys.stderr)
         else:
-            print("fixture_cleanup=retained_locked_or_dirty; inspect /tmp/ordior-issue8-*", file=sys.stderr)
+            print(f"fixture_cleanup=retained path={self.root}", file=sys.stderr)
 
     def test_worktrees_share_repository_metadata_but_not_worktree_state(self):
         fixture = self.fixture
@@ -61,7 +73,8 @@ readlink /proc/self/ns/net
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("status=passed direct=hidden metadata=visible temp_write=allowed review_write=denied", result.stdout)
         self.assertNotEqual(result.stdout.split("netns=")[-1].strip(), os.readlink("/proc/self/ns/net"))
-        self.assertFalse((fixture.second / "review-write").exists())
+        attempted_path = fixture.first / "review-write"
+        self.assertFalse(attempted_path.exists() or attempted_path.is_symlink())
 
     def test_independent_clone_has_separate_metadata_but_only_its_fetched_objects(self):
         fixture = self.fixture
@@ -73,6 +86,15 @@ readlink /proc/self/ns/net
             probe.metadata_path(fixture, fixture.independent, "objects"),
             probe.metadata_path(fixture, fixture.first, "objects"),
         )
+        independent_inodes = self.object_inodes(probe.metadata_path(fixture, fixture.independent, "objects"))
+        source_object_dirs = [
+            fixture.seed / ".git" / "objects",
+            fixture.bare / "objects",
+            probe.metadata_path(fixture, fixture.first, "objects"),
+        ]
+        self.assertTrue(independent_inodes)
+        for object_dir in source_object_dirs:
+            self.assertFalse(independent_inodes & self.object_inodes(object_dir), object_dir)
         self.assertEqual(
             probe.run_git(fixture.home, "-C", str(fixture.independent), "show", "origin/design:design-only.txt").stdout,
             "ISSUE8_SYNTHETIC_MARKER\n",
@@ -89,6 +111,87 @@ printf 'independent_metadata=separate fetched_object=visible other_worktree=hidd
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("independent_metadata=separate fetched_object=visible other_worktree=hidden", result.stdout)
+
+    @staticmethod
+    def object_inodes(objects: Path) -> set[tuple[int, int]]:
+        inodes = set()
+        for current, _, files in os.walk(objects, followlinks=False):
+            for name in files:
+                path = Path(current) / name
+                metadata = path.lstat()
+                if stat.S_ISREG(metadata.st_mode):
+                    inodes.add((metadata.st_dev, metadata.st_ino))
+        return inodes
+
+    def test_cleanup_refuses_a_reasoned_worktree_lock_without_other_dirty_state(self):
+        fixture = self.fixture
+        locked = probe.run_git(
+            fixture.home, "-C", str(fixture.clone), "worktree", "lock", "--reason", "synthetic test", str(fixture.second)
+        )
+        self.assertEqual(locked.returncode, 0)
+        self.addCleanup(
+            probe.run_git, fixture.home, "-C", str(fixture.clone), "worktree", "unlock", str(fixture.second)
+        )
+        listing = probe.run_git(
+            fixture.home, "-C", str(fixture.clone), "worktree", "list", "--porcelain"
+        ).stdout
+        self.assertIn("locked synthetic test", listing)
+        self.assertEqual(listing.count("locked "), 1)
+        for repository in (fixture.seed, fixture.clone, fixture.independent, fixture.first, fixture.second):
+            self.assertEqual(
+                probe.run_git(fixture.home, "-C", str(repository), "status", "--porcelain", "--untracked-files=all").stdout,
+                "",
+            )
+        self.assertFalse(any(fixture.root.rglob("*.lock")))
+        self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
+
+    def test_cleanup_refuses_a_lock_without_a_reason(self):
+        fixture = self.fixture
+        self.assertEqual(
+            probe.run_git(fixture.home, "-C", str(fixture.clone), "worktree", "lock", str(fixture.second)).returncode,
+            0,
+        )
+        self.addCleanup(
+            probe.run_git, fixture.home, "-C", str(fixture.clone), "worktree", "unlock", str(fixture.second)
+        )
+        listing = probe.run_git(
+            fixture.home, "-C", str(fixture.clone), "worktree", "list", "--porcelain"
+        ).stdout
+        self.assertIn("\nlocked\n", listing)
+        self.assertFalse(any(fixture.root.rglob("*.lock")))
+        self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
+
+    def test_cleanup_checks_independent_clone_partial_setup_and_query_errors(self):
+        fixture = self.fixture
+        dirty_file = fixture.independent / "uncommitted-synthetic.txt"
+        dirty_file.write_text("synthetic dirty state\n")
+        self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
+        dirty_file.unlink()
+
+        real_run_git = probe.run_git
+
+        def fail_independent_status(home, *args, **kwargs):
+            if str(fixture.independent) in args and "status" in args:
+                return subprocess.CompletedProcess(args, 128, "", "synthetic status failure")
+            return real_run_git(home, *args, **kwargs)
+
+        with patch.object(probe, "run_git", side_effect=fail_independent_status):
+            self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
+
+        partial_root = Path(tempfile.mkdtemp(prefix="ordior-issue8-partial-", dir="/tmp"))
+        (partial_root / "home").mkdir()
+        (partial_root / "seed").mkdir()
+        self.assertFalse(probe.fixture_is_safe_to_remove(partial_root))
+        shutil.rmtree(partial_root)
+
+    def test_cleanup_rejects_metadata_that_points_outside_fixture(self):
+        fixture = self.fixture
+        git_file = fixture.second / ".git"
+        original = git_file.read_bytes()
+        self.addCleanup(git_file.write_bytes, original)
+        git_file.write_text("gitdir: /tmp/ordior-issue8-outside-must-not-be-read\n")
+        self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
+        self.assertTrue(fixture.root.is_dir())
 
     def test_read_only_metadata_blocks_staging_but_writable_metadata_runs_shared_hook(self):
         fixture = self.fixture
@@ -137,7 +240,7 @@ printf 'independent_metadata=separate fetched_object=visible other_worktree=hidd
     def test_concurrent_branch_claim_lock_and_dirty_removal_fail_safely(self):
         fixture = self.fixture
         barrier = threading.Barrier(2)
-        paths = [fixture.root / "race-a", fixture.root / "race-b"]
+        paths = [fixture.root / "worktrees" / "race-a", fixture.root / "worktrees" / "race-b"]
 
         def add_racing_worktree(path):
             barrier.wait(timeout=3)
@@ -176,13 +279,13 @@ printf 'independent_metadata=separate fetched_object=visible other_worktree=hidd
             blocked_add = probe.run_git(fixture.home, "-C", str(fixture.first), "add", "--", "tracked.txt", check=False)
             self.assertNotEqual(blocked_add.returncode, 0)
             self.assertTrue(index_lock.exists())
-            self.assertFalse(probe.fixture_is_safe_to_remove(fixture.home, fixture.clone))
+            self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
         finally:
             if holder.poll() is None:
                 holder.terminate()
             holder.wait(timeout=3)
         self.assertTrue(index_lock.exists())
-        self.assertFalse(probe.fixture_is_safe_to_remove(fixture.home, fixture.clone))
+        self.assertFalse(probe.fixture_is_safe_to_remove(fixture.root))
         # The test owns this synthetic lock and removes it only after its holder exits.
         index_lock.unlink()
 

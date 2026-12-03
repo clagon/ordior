@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,8 +75,8 @@ def prepare_fixture(root: Path) -> Fixture:
     (seed / "tracked.txt").write_text("initial synthetic content\n")
     run_git(home, "-C", str(seed), "add", "tracked.txt")
     run_git(home, "-C", str(seed), "commit", "-m", "synthetic base")
-    run_git(home, "clone", "--bare", "--quiet", str(seed), str(bare))
-    run_git(home, "clone", "--quiet", str(bare), str(clone))
+    run_git(home, "clone", "--bare", "--no-hardlinks", "--quiet", str(seed), str(bare))
+    run_git(home, "clone", "--no-hardlinks", "--quiet", str(bare), str(clone))
     run_git(home, "-C", str(clone), "config", "user.name", "Issue 8 Fixture")
     run_git(home, "-C", str(clone), "config", "user.email", "issue8@example.invalid")
     first.parent.mkdir()
@@ -85,7 +86,7 @@ def prepare_fixture(root: Path) -> Fixture:
     run_git(home, "-C", str(second), "add", "design-only.txt")
     run_git(home, "-C", str(second), "commit", "-m", "synthetic design change")
     run_git(home, "-C", str(second), "push", str(bare), "design")
-    run_git(home, "clone", "--quiet", str(bare), str(independent))
+    run_git(home, "clone", "--no-hardlinks", "--quiet", str(bare), str(independent))
 
     common = Path(run_git(home, "-C", str(first), "rev-parse", "--git-common-dir").stdout.strip())
     if not common.is_absolute():
@@ -102,27 +103,150 @@ def metadata_path(fixture: Fixture, worktree: Path, name: str) -> Path:
     return (path if path.is_absolute() else worktree / path).resolve()
 
 
-def fixture_is_safe_to_remove(home: Path, clone: Path) -> bool:
-    """Refuse test-fixture removal while a worktree is locked or dirty."""
+def _repository_git_dir(worktree: Path, root: Path) -> Path | None:
+    """Resolve a fixture repository's Git metadata only after lexical containment checks."""
 
-    root = clone.parent
-    if any(root.rglob("*.lock")):
+    marker = worktree / ".git"
+    try:
+        marker_mode = marker.lstat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISLNK(marker_mode):
+        return None
+    if stat.S_ISDIR(marker_mode):
+        git_dir = marker
+    elif stat.S_ISREG(marker_mode):
+        lines = marker.read_text().splitlines()
+        if len(lines) != 1 or not lines[0].startswith("gitdir: "):
+            return None
+        git_dir = Path(lines[0][len("gitdir: "):])
+        if not git_dir.is_absolute():
+            git_dir = worktree / git_dir
+    else:
+        return None
+
+    lexical_git_dir = Path(os.path.abspath(git_dir))
+    if lexical_git_dir != root and root not in lexical_git_dir.parents:
+        return None
+    resolved_git_dir = lexical_git_dir.resolve(strict=True)
+    if resolved_git_dir != root and root not in resolved_git_dir.parents:
+        return None
+
+    common_dir_file = resolved_git_dir / "commondir"
+    try:
+        common_mode = common_dir_file.lstat().st_mode
+    except FileNotFoundError:
+        common_mode = None
+    if common_mode is not None:
+        if not stat.S_ISREG(common_mode):
+            return None
+        common_value = common_dir_file.read_text().strip()
+        common_dir = Path(common_value)
+        if not common_dir.is_absolute():
+            common_dir = resolved_git_dir / common_dir
+        lexical_common_dir = Path(os.path.abspath(common_dir))
+        if lexical_common_dir != root and root not in lexical_common_dir.parents:
+            return None
+        resolved_common_dir = lexical_common_dir.resolve(strict=True)
+        if resolved_common_dir != root and root not in resolved_common_dir.parents:
+            return None
+    return resolved_git_dir
+
+
+def fixture_is_safe_to_remove(root: Path) -> bool:
+    """Remove only a complete, clean fixture whose state stays under its temp root."""
+
+    temp_root = Path("/tmp")
+    if root.parent != temp_root or not root.name.startswith("ordior-issue8-") or root.is_symlink():
         return False
-    if not (clone / ".git").exists():
-        return True
-    listing = run_git(home, "-C", str(clone), "worktree", "list", "--porcelain", check=False)
-    if listing.returncode:
-        return False
-    for block in listing.stdout.split("\n\n"):
-        lines = block.splitlines()
-        if "locked" in lines:
+    try:
+        resolved_root = root.resolve(strict=True)
+        if resolved_root.parent != temp_root.resolve(strict=True) or not resolved_root.is_dir():
             return False
-        path_line = next((line[5:] for line in lines if line.startswith("worktree ")), None)
-        if path_line and Path(path_line).exists():
-            status = run_git(home, "-C", path_line, "status", "--porcelain", check=False)
+
+        required_entries = {"home", "seed", "origin.git", "clone", "worktrees", "independent-clone"}
+        if not required_entries.issubset({entry.name for entry in resolved_root.iterdir()}):
+            return False
+
+        for current, directories, files in os.walk(resolved_root, followlinks=False):
+            current_path = Path(current)
+            if current_path.is_symlink():
+                return False
+            if any((current_path / name).is_symlink() for name in directories + files):
+                return False
+            if any(name.endswith(".lock") for name in files):
+                return False
+
+        home = resolved_root / "home"
+        if any(home.iterdir()):
+            return False
+        repositories = [resolved_root / "seed", resolved_root / "clone", resolved_root / "independent-clone"]
+        for repository in repositories:
+            if _repository_git_dir(repository, resolved_root) is None:
+                return False
+            top = run_git(home, "-C", str(repository), "rev-parse", "--show-toplevel", check=False)
+            if top.returncode or Path(top.stdout.strip()).resolve(strict=True) != repository:
+                return False
+            status = run_git(
+                home, "-C", str(repository), "status", "--porcelain", "--untracked-files=all", check=False
+            )
             if status.returncode or status.stdout:
                 return False
-    return True
+
+        bare_check = run_git(
+            home, "--git-dir", str(resolved_root / "origin.git"), "rev-parse", "--is-bare-repository", check=False
+        )
+        if bare_check.returncode or bare_check.stdout.strip() != "true":
+            return False
+
+        listing = run_git(
+            home, "-C", str(resolved_root / "clone"), "worktree", "list", "--porcelain", check=False
+        )
+        if listing.returncode:
+            return False
+
+        listed_worktrees: set[Path] = set()
+        for block in listing.stdout.strip().split("\n\n"):
+            lines = block.splitlines()
+            if any(line == "locked" or line.startswith("locked ") for line in lines):
+                return False
+            path_line = next((line[len("worktree "):] for line in lines if line.startswith("worktree ")), None)
+            if path_line is None:
+                return False
+            worktree = Path(path_line)
+            if not worktree.is_absolute():
+                return False
+            lexical_worktree = Path(os.path.abspath(worktree))
+            if lexical_worktree != resolved_root and resolved_root not in lexical_worktree.parents:
+                return False
+            resolved_worktree = lexical_worktree.resolve(strict=True)
+            if resolved_worktree != resolved_root and resolved_root not in resolved_worktree.parents:
+                return False
+            if not resolved_worktree.is_dir():
+                return False
+            if _repository_git_dir(resolved_worktree, resolved_root) is None:
+                return False
+            status = run_git(
+                home, "-C", str(resolved_worktree), "status", "--porcelain", "--untracked-files=all", check=False
+            )
+            if status.returncode or status.stdout:
+                return False
+            listed_worktrees.add(resolved_worktree)
+
+        worktree_root = resolved_root / "worktrees"
+        actual_worktrees = {path.resolve(strict=True) for path in worktree_root.iterdir()}
+        listed_linked_worktrees = {path for path in listed_worktrees if path != resolved_root / "clone"}
+        listed_worktree_children = {path for path in listed_linked_worktrees if path.parent == worktree_root}
+        if actual_worktrees != listed_worktree_children:
+            return False
+        expected_entries = required_entries | {
+            path.name for path in listed_linked_worktrees if path.parent == resolved_root
+        }
+        if {entry.name for entry in resolved_root.iterdir()} != expected_entries:
+            return False
+        return resolved_root / "clone" in listed_worktrees
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
 
 
 def sandbox_call(
