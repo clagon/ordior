@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -229,6 +230,16 @@ func TestPermissionHookDecisionOutputIsOneTimeAllowOrDeny(t *testing.T) {
 	}
 }
 
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestPermissionResponseWriteFailureIsObservable(t *testing.T) {
+	if err := writePermissionExchange(failingWriter{}, permissionExchange{ID: "request", Decision: "allow"}); err == nil {
+		t.Fatal("failed socket response write was reported as successful")
+	}
+}
+
 func TestPermissionHookAnswerAndTimeoutFailClosed(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -332,6 +343,90 @@ func TestPermissionSocketReturnsOnlyCorrelatedExplicitDecisions(t *testing.T) {
 			}
 			if got == "allow" && permissionTargetState(target) != "absent" {
 				t.Fatal("approval changed target before the tool ran")
+			}
+		})
+	}
+}
+
+func TestPermissionHookSubprocessCompletesParentSocketApproval(t *testing.T) {
+	for _, sandboxed := range []bool{false, true} {
+		name := "regular"
+		if sandboxed {
+			name = "inner sandbox"
+		}
+		t.Run(name, func(t *testing.T) {
+			if os.Getenv("ORDIOR_PERMISSION_HOOK_CHILD") == "1" {
+				args := []string{"-approval-target", os.Getenv("ORDIOR_PERMISSION_TARGET"), "-approval-socket", os.Getenv("ORDIOR_PERMISSION_SOCKET"), "-approval-timeout", "1s"}
+				if probe := os.Getenv("ORDIOR_PERMISSION_PROBE"); probe != "" {
+					args = append(args, "-sandbox-deny-target", probe)
+				}
+				if err := runPermissionHook(args); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(2)
+				}
+				os.Exit(0)
+			}
+
+			root, err := os.MkdirTemp("", "ordior-permission-socket-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(root) })
+			workspace := root
+			probe := ""
+			if sandboxed {
+				workspace = filepath.Join(root, "workspace")
+				if err := os.Mkdir(workspace, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filepath.Join(root, "outside"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target := filepath.Join(workspace, "approved.txt")
+			if sandboxed {
+				probe = permissionSandboxProbePath(target)
+			}
+			socketPath := filepath.Join(root, "approval.sock")
+			listener, err := net.Listen("unix", socketPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(socketPath, 0o600); err != nil {
+				_ = listener.Close()
+				t.Fatal(err)
+			}
+			request, err := json.Marshal(map[string]any{
+				"hook_event_name": "PermissionRequest",
+				"tool_name":       "Bash",
+				"tool_input":      map[string]string{"command": permissionTestCommand(target, probe)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			command := exec.Command(os.Args[0], "-test.run=^TestPermissionHookSubprocessCompletesParentSocketApproval$")
+			command.Env = append(os.Environ(), "ORDIOR_PERMISSION_HOOK_CHILD=1", "ORDIOR_PERMISSION_TARGET="+target, "ORDIOR_PERMISSION_SOCKET="+socketPath, "ORDIOR_PERMISSION_PROBE="+probe)
+			command.Stdin = bytes.NewReader(request)
+			var stdout bytes.Buffer
+			command.Stdout = &stdout
+			var stderr bytes.Buffer
+			command.Stderr = &stderr
+			serverDone := make(chan struct{})
+			go func() {
+				defer close(serverDone)
+				servePermissionRequestsForMode(listener, target, probe, strings.NewReader("y\n"), time.Second)
+			}()
+			if err := command.Run(); err != nil {
+				_ = listener.Close()
+				<-serverDone
+				t.Fatalf("permission hook subprocess failed: %v; stderr=%s", err, stderr.String())
+			}
+			<-serverDone
+			if !strings.Contains(stdout.String(), `"behavior":"allow"`) {
+				t.Fatalf("hook response = %q; want explicit allow", stdout.String())
+			}
+			if permissionTargetState(target) != "absent" {
+				t.Fatalf("hook process created the target before tool execution: %s", permissionTargetState(target))
 			}
 		})
 	}
@@ -572,6 +667,7 @@ func TestPreToolGuardAllowsOnlyExactTemporaryTouch(t *testing.T) {
 		strings.Replace(valid, "PreToolUse", "PermissionRequest", 1),
 		strings.Replace(valid, commandJSONString(t, "touch "+shellQuote(target)), commandJSONString(t, "touch "+shellQuote(target)+"; id"), 1),
 		strings.Replace(valid, `"Bash"`, `"Read"`, 1),
+		strings.Replace(valid, `"tool_input":{`, `"tool_input":{"dangerouslyDisableSandbox":true,`, 1),
 		`{`,
 	} {
 		var output bytes.Buffer
@@ -608,8 +704,121 @@ func TestPermissionTargetStateIsCheckedBeforeAndAfterApproval(t *testing.T) {
 	}
 }
 
+func TestPermissionInnerSandboxAuditRequiresObservedApprovalAndSandboxEvidence(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "workspace", "approved.txt")
+	probe := filepath.Join(root, "outside", "blocked.txt")
+	marker := filepath.Join(root, "workspace", ".probe-result.json")
+	if err := os.Mkdir(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Dir(probe), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	newAudit := func(outcome permissionHookOutcome) permissionTestAudit {
+		outcomes := make(chan permissionHookOutcome, 1)
+		outcomes <- outcome
+		return permissionTestAudit{
+			outcomes: outcomes, expectedOutcome: outcome.State, target: target, sandboxProbe: probe, probeResult: marker,
+			probeResultState: "absent", parentNetNS: "net:[outer]",
+			processCompleted: true, resultSeen: true,
+			result: streamMessage{Subtype: "success"}, terminal: "completed",
+		}
+	}
+	t.Run("actual approval must match requested trial", func(t *testing.T) {
+		audit := newAudit(permissionHookOutcome{State: "human_deny", Decision: "deny", ResponseSent: true})
+		audit.expectedOutcome = "allow"
+		if err := validatePermissionTestAudit(audit, "absent", "absent", nil); err == nil {
+			t.Fatal("wrong human decision was accepted as the allow trial")
+		}
+	})
+
+	t.Run("allow requires target and denied outside probe", func(t *testing.T) {
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(permissionSandboxProbeResult{WorkWrite: "created", OutsideWrite: "denied", OutsideErrno: syscall.EACCES.Error(), NetNS: "net:[test]"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit := newAudit(permissionHookOutcome{State: "allow", Decision: "allow", ResponseSent: true})
+		audit.probeResultState = "created"
+		audit.probeResultData = data
+		if err := validatePermissionTestAudit(audit, "created", "absent", nil); err != nil {
+			t.Fatalf("valid allow evidence rejected: %v", err)
+		}
+		_ = os.Remove(target)
+		data, err = json.Marshal(permissionSandboxProbeResult{WorkWrite: "created", OutsideWrite: "denied", OutsideErrno: syscall.EROFS.Error(), NetNS: "net:[test]"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		audit = newAudit(permissionHookOutcome{State: "allow", Decision: "allow", ResponseSent: true})
+		audit.probeResultState = "created"
+		audit.probeResultData = data
+		if err := validatePermissionTestAudit(audit, "created", "absent", nil); err != nil {
+			t.Fatalf("read-only filesystem denial was rejected: %v", err)
+		}
+		_ = os.Remove(target)
+	})
+
+	for _, test := range []struct {
+		name       string
+		outcome    permissionHookOutcome
+		target     string
+		probe      string
+		result     streamMessage
+		cleanupErr error
+	}{
+		{name: "hook not reached", outcome: permissionHookOutcome{State: "not_reached", ResponseSent: false}},
+		{name: "timeout leaves files absent", outcome: permissionHookOutcome{State: "timeout", Decision: "deny", ResponseSent: true}, result: streamMessage{Subtype: "success", PermissionDenials: []json.RawMessage{json.RawMessage(`{}`)}}},
+		{name: "denied target unexpectedly created", outcome: permissionHookOutcome{State: "human_deny", Decision: "deny", ResponseSent: true}, target: "created", result: streamMessage{Subtype: "success", PermissionDenials: []json.RawMessage{json.RawMessage(`{}`)}}},
+		{name: "allow outside file unexpectedly created", outcome: permissionHookOutcome{State: "allow", Decision: "allow", ResponseSent: true}, target: "created", probe: "created"},
+		{name: "cleanup failed", outcome: permissionHookOutcome{State: "human_deny", Decision: "deny", ResponseSent: true}, cleanupErr: errors.New("remove failed")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.target == "created" {
+				if err := os.WriteFile(target, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(target)
+			}
+			if test.probe == "created" {
+				if err := os.WriteFile(probe, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(probe)
+			}
+			audit := newAudit(test.outcome)
+			if test.probe == "created" {
+				audit.probeResultState = "created"
+			}
+			if test.result.Subtype != "" {
+				audit.result = test.result
+			}
+			if err := validatePermissionTestAudit(audit, test.target, test.probe, test.cleanupErr); err == nil {
+				t.Fatal("invalid permission test evidence was accepted")
+			}
+		})
+	}
+}
+
+func TestRateLimitRejectionBlocksPermissionTest(t *testing.T) {
+	for _, test := range []struct {
+		info string
+		want bool
+	}{{`{"status":"rejected"}`, true}, {`{"status":"rate_limit"}`, true}, {`{"status":"allowed"}`, false}, {`{`, false}} {
+		if got := rateLimitRejected(json.RawMessage(test.info)); got != test.want {
+			t.Errorf("rateLimitRejected(%s) = %t, want %t", test.info, got, test.want)
+		}
+	}
+}
+
 func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
-	args, target, cleanup, err := permissionHookTestArgs(strings.NewReader(""))
+	args, target, cleanup, _, err := permissionHookTestArgs(strings.NewReader(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,6 +854,9 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 		cleanup()
 		t.Fatal(err)
 	}
+	if settings.Sandbox != nil {
+		t.Fatal("standalone hook mode must retain its sandbox-free settings")
+	}
 	entry := settings.Hooks["PermissionRequest"][0].Hooks[0]
 	if entry.Type != "command" || entry.Command == "" || entry.Timeout != 15 || entry.OnFailure != "block" || !containsArg(entry.Args, target) || !containsArg(entry.Args, "-approval-socket") {
 		cleanup()
@@ -675,6 +887,100 @@ func TestPermissionHookTestBuildsOnlyEphemeralRestrictedSettings(t *testing.T) {
 	}
 	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary settings remain after cleanup: %v", err)
+	}
+}
+
+func TestPermissionInnerSandboxTestRequiresActiveStrictSandbox(t *testing.T) {
+	if _, _, _, _, err := permissionInnerSandboxTestArgs(strings.NewReader(""), ""); err == nil {
+		t.Fatal("inner sandbox test accepted a missing expected outcome")
+	}
+	args, target, cleanup, audit, err := permissionInnerSandboxTestArgs(strings.NewReader(""), "allow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cleanup() })
+	probe := permissionSandboxProbePath(target)
+	settingsPath := ""
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--settings" {
+			settingsPath = args[i+1]
+		}
+	}
+	if settingsPath == "" || !validPermissionTarget(target) || !validSandboxProbe(target, probe) {
+		t.Fatalf("inner sandbox test paths are invalid: settings=%q target=%q probe=%q", settingsPath, target, probe)
+	}
+	if permissionTargetState(target) != "absent" || permissionTargetState(probe) != "absent" {
+		t.Fatalf("test paths must be absent before approval: target=%s probe=%s", permissionTargetState(target), permissionTargetState(probe))
+	}
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(filepath.Dir(target)), "outside", "outer-control.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("outer sandbox positive control remains: %v", err)
+	}
+	settingsBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings permissionHookSettings
+	if err := json.Unmarshal(settingsBytes, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings.Sandbox == nil || !settings.Sandbox.Enabled || !settings.Sandbox.FailIfUnavailable || settings.Sandbox.AllowUnsandboxedCommands || settings.Sandbox.EnableWeakerNestedSandbox {
+		t.Fatalf("sandbox settings must require the normal sandbox without fallback: %#v", settings.Sandbox)
+	}
+	if settings.Sandbox.AutoAllowBashIfSandboxed {
+		t.Fatal("sandboxed Bash must still require the PermissionRequest approval")
+	}
+	for _, deniedPath := range []string{"~/.claude", "~/.claude.json", "~/.config/claude", "~/.ssh", "~/.aws"} {
+		found := false
+		for _, candidate := range settings.Sandbox.Filesystem.DenyRead {
+			if candidate == deniedPath {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("sandbox denyRead is missing credential path %q", deniedPath)
+		}
+	}
+	var rawSettings map[string]any
+	if err := json.Unmarshal(settingsBytes, &rawSettings); err != nil {
+		t.Fatal(err)
+	}
+	sandboxJSON := rawSettings["sandbox"].(map[string]any)
+	if autoAllow, ok := sandboxJSON["autoAllowBashIfSandboxed"].(bool); !ok || autoAllow {
+		t.Fatalf("generated sandbox settings must explicitly encode autoAllowBashIfSandboxed=false: %#v", sandboxJSON)
+	}
+	if audit == nil || audit.outcomes == nil || audit.target != target || audit.sandboxProbe != probe {
+		t.Fatalf("inner sandbox run audit is incomplete: %#v", audit)
+	}
+	if len(settings.Sandbox.Filesystem.DenyWrite) != 1 || settings.Sandbox.Filesystem.DenyWrite[0] != filepath.Dir(probe) {
+		t.Fatalf("sandbox denyWrite = %#v, want only %q", settings.Sandbox.Filesystem.DenyWrite, filepath.Dir(probe))
+	}
+	command := permissionTestCommand(target, probe)
+	preTool := settings.Hooks["PreToolUse"][0].Hooks[0]
+	permissionHook := settings.Hooks["PermissionRequest"][0].Hooks[0]
+	if !containsArg(preTool.Args, "-sandbox-deny-target") || !containsArg(preTool.Args, probe) || !containsArg(permissionHook.Args, "-sandbox-deny-target") || !containsArg(permissionHook.Args, probe) {
+		t.Fatalf("hooks do not validate the fixed sandbox probe: PreToolUse=%#v PermissionRequest=%#v", preTool.Args, permissionHook.Args)
+	}
+	for _, expected := range []string{"--restricted", "--strict-mcp-config", "--tools", "Bash", "--permission-mode", "default", "--permission-prompts", "none", "--model", "sonnet", "--max-turns", "2", "--no-session-persistence"} {
+		if !containsArg(args, expected) {
+			t.Fatalf("inner sandbox CLI args missing %q: %v", expected, args)
+		}
+	}
+	if containsArg(args, "--dangerously-disable-sandbox") || containsArg(args, "--no-sandbox") || containsArg(args, "--enable-weaker-nested-sandbox") {
+		t.Fatalf("inner sandbox test contains an unsupported sandbox escape: %v", args)
+	}
+	request := `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":` + commandJSONString(t, command) + `}}`
+	if _, err := parseToolRequestForMode([]byte(request), target, probe, "PreToolUse"); err != nil {
+		t.Fatalf("fixed sandbox probe command rejected: %v", err)
+	}
+	modified := strings.Replace(request, commandJSONString(t, command), commandJSONString(t, command+"; id"), 1)
+	if _, err := parseToolRequestForMode([]byte(modified), target, probe, "PreToolUse"); err == nil {
+		t.Fatal("modified sandbox probe command was accepted")
+	}
+	for _, event := range []string{"PreToolUse", "PermissionRequest"} {
+		unsafe := `{"hook_event_name":"` + event + `","tool_name":"Bash","tool_input":{"dangerouslyDisableSandbox":true,"command":` + commandJSONString(t, command) + `}}`
+		if _, err := parseToolRequestForMode([]byte(unsafe), target, probe, event); err == nil {
+			t.Fatalf("%s request with dangerouslyDisableSandbox=true was accepted", event)
+		}
 	}
 }
 

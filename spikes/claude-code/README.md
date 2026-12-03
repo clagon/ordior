@@ -11,6 +11,7 @@ claude --version
 claude auth status
 GO111MODULE=off go test -race ./...
 GO111MODULE=off go vet ./...
+python3 -B -m unittest test_ordior_verify_supervisor.py
 GO111MODULE=off go run . -prompt 'Reply with exactly: claude-code-ok'
 ```
 
@@ -61,6 +62,203 @@ GO111MODULE=off go run . -permission-hook-test -cli claude
 | 無応答 | `decision=deny reason=timeout` | `absent` | 1 |
 
 再確認時は親プロセスの端末に表示される固定の`touch`要求だけに`y`または`n`を入力する。無応答は10秒後にdenyとなる。予期しない操作が提案された場合は回答せず中断し、無理に再試行しない。設定・Socket・一時ファイルは終了時に削除される。
+
+### 外側OS隔離とClaude Code内部sandboxの統合検証
+
+Issue #7の統合試験用に`-permission-inner-sandbox-test`を追加した。既存の`-permission-hook-test`は従来のHook単体試験として残す。この新モードはClaude Codeの一時設定で`sandbox.enabled=true`、`sandbox.failIfUnavailable=true`、`sandbox.allowUnsandboxedCommands=false`、`sandbox.enableWeakerNestedSandbox=false`、`sandbox.autoAllowBashIfSandboxed=false`を指定する。内側sandboxが利用できないときはClaude Codeを起動失敗させ、sandbox外への再実行や弱いnested sandboxへの切替は行わない。
+
+このモードは0700の一時rootの下に`workspace/`と`sandbox denyWrite`対象の`outside/`を作り、Go親プロセスから`outside/outer-control.txt`を作成・削除する。親プロセスの陽性対照が成立しなければClaude Codeを起動しない。外側OS隔離はこの一時rootだけを一時書込み可能にし、それ以外のホスト領域を引き続き隔離する必要がある。Claude Codeの作業ディレクトリは`workspace/`で、内側sandboxは`outside/`を拒否する。Hookと親のSocket通信はClaude Code内側sandboxの外で行われるが、外側OS隔離内に留まる。
+
+#### 外側隔離用バイナリの準備
+
+次のスクリプトは非特権で現在のcheckoutをビルドし、既に用意された公開先へ0555のバイナリを置き、headとSHA-256を表示する。Go 1.22.2を使い、公開先は外側隔離内でread-only mountする場所を人間が用意する。
+
+```sh
+cd spikes/claude-code
+./prepare-ordior-verify-binary.sh /path/to/operator-prepared/publish-directory
+```
+
+続いて、実際のディストリビューション名、Agent専用ユーザー、Claude CLI/Node配置とスクリプト出力のhead・SHA-256を引数に渡し、人間がスクリプトを起動する。`sudo systemd-run`が一時unitを作る。人間以外がこのスクリプトや任意のroot commandを呼べるsudoers設定・恒久特権サービスは作らない。
+
+```sh
+./run-ordior-verify-outer-isolation.sh \
+  --distro-name '<専用WSL名>' \
+  --agent-user '<Agent専用ユーザー>' \
+  --claude-bin /opt/claude/bin/claude \
+  --claude-root /opt/claude \
+  --node-root /opt/node \
+  --binary /path/to/operator-prepared/publish-directory/claude-code-issue7 \
+  --expected-head '<prepareスクリプトが表示した40桁head>' \
+  --expected-sha256 '<prepareスクリプトが表示したSHA-256>'
+```
+
+統合モードでは、起動前にrunnerが非特権でcheckoutのclean状態・head・配布バイナリのmode/hashを確認する。`WSL_DISTRO_NAME`が人間指定値と一致しない場合はsudoを呼ばず中止する。確認済みsupervisorとバイナリだけをroot所有0700の一時staging directoryへ0555でコピーし、root supervisorはその固定コピーから実行する。supervisor自身はcheckoutをgitで開かず、配布バイナリのroot所有・mode・hashを再確認する。probe binaryはAgentから読めるroot-owned RuntimeDirectory/binへ排他的に0555で複製し、sandbox内の`/opt/ordior-probe/claude-code-issue7`へread-only bindする。RuntimeDirectory内の`bin`と`config`はroot所有・0755、`home`/`work`/`outside`はAgent所有・0700とする。合成`passwd`/`group`およびresolver設定はroot所有・0444で、Agent UIDがconfigやidentityファイルを変更・置換できないことを確認する。CLIとNode.jsの実行ファイルは別々の指定root配下で解決・検証し、Agent UIDから両ファイルと親pathを変更できないことを確認する。runnerはUbuntu 24.04/WSL2、systemd 255、bubblewrap 0.9.0、nftables 1.0.9、slirp4netns 1.2.1、socat 1.8.0.0、ripgrep 14.1.0、Node.js 24.22.3、Claude Code 2.1.330を確認する。専用UIDに別プロセスがないこと（`ps`の空結果status 1を許容し、曖昧な失敗は拒否）と`/dev/net/tun`を確認後、systemdの有限cgroup内で一時netnsを作る。netns内にdefault-drop firewallを先に適用してから、host loopback/DNS無効・sandbox/seccomp有効のslirp4netnsを起動する。独立netnsから4ドメインを公開DNSで解決し、公開IPv4だけを一時pinしてからDNSを閉じ、専用UID/NNP/bubblewrapで起動する。IP固定は厳密なドメインallowlistではないため、追加の通信先は自動許可せず試験を中止する。共有network namespace、共有WSL設定、既存rulesetには触れない。
+
+#### 外部通信なしのCLI起動確認
+
+通常モードと同じ一時systemd unit、root staging、専用UID、root所有RuntimeDirectoryとbubblewrap設定を使い、`--mode cli-startup-only`で明示的に実行する。モードを省略した場合は従来どおり`integration`で、認証・3試行・firewall counter条件も変わらない。CLI-onlyモードでも現行checkoutと配布binaryの検証・stagingは必要だが、Go probeは起動しない。
+
+```sh
+./run-ordior-verify-outer-isolation.sh \
+  --distro-name '<専用WSL名>' \
+  --agent-user '<Agent専用ユーザー>' \
+  --claude-bin /opt/claude/bin/claude \
+  --claude-root /opt/claude \
+  --node-root /opt/node \
+  --binary /path/to/operator-prepared/publish-directory/claude-code-issue7 \
+  --expected-head '<prepareスクリプトが表示した40桁head>' \
+  --expected-sha256 '<prepareスクリプトが表示したSHA-256>' \
+  --mode cli-startup-only
+```
+
+成功時は固定phaseでnamespace作成、deny-all firewall、offline resolver、ネットワーク確認、bubblewrap version、sandbox内`true`、Claude Code version、Node.js version、撤去前のoffline network再確認がすべて`passed`となり、最後に`cli_startup: bubblewrap=true sandbox=true claude=true node=true`と`cli_startup_cleanup=passed`を表示する。成功には一時HOME、namespace、mount、systemd unit/runtime directoryの撤去確認も必要。
+
+このモードは独立netnsのidentity確認後、inetのinput/forward/output chainをdefault dropで設定し、IPv4/IPv6両方を拒否する。lo以外のinterfaceとloopback以外のrouteがないこと、drop policyが維持されていることを確認する。DNS/NAT/slirp4netnsは起動せず、空のhosts/resolv.confと`hosts: files`のnsswitchを使う。既存認証HOMEは公開せず、空の一時HOMEを使用する。
+
+依存・artifact・専用UID・namespace・firewall・route・sandbox・version・timeout・cleanupのいずれかが失敗したら非ゼロ終了する。firewall設定の変更、sandbox外での再試行、無通信条件の緩和は行わない。実行前のWSL名確認が不一致ならsudoを呼ばず中止する。診断ログには固定phase/status/classificationと数値exit codeだけを出す。
+
+この成功が示すのは外部通信を遮断した状態でのCLI起動とversion確認だけである。統合試験、通常モードのegress counter条件、Claude Code内部sandbox、PermissionRequest Hook、認証、モデル呼び出しの成功にはならない。これらの実地確認は従来の人間実行手順で行う。
+
+#### bubblewrap status FDとCLI出力の分離
+
+人間によるbubblewrap 0.9.0の最小再現では、`--json-status-fd 1`でJSON child-pidを取得できた一方、子プロセスの`printf`は`Bad file descriptor`となり、stdout markerが出なかった。`--json-status-fd 3`ではJSON statusとstdout markerを取得でき、終了コード0になった。runnerはstatus JSON用の専用memfdを作成し、実FD番号を`pass_fds`で渡す。seek可能なmemfdから終了後に読むため、status pipeの満杯待ちによるデッドロックは起きない。timeout時はCLI確認のprocess group全体を終了してから待機し、memfdを閉じる。stdout/stderrは従来どおり別々に捕捉し、status JSONは別FDで厳密に検査する。PID等のstatus値やraw出力は診断ログへ出さない。
+
+次の実wrapper列の継承確認は人間が専用WSL上で行う。以下はsudoで一時的にroot権限を得て、`nsenter`、`runuser`、`setpriv`、bubblewrap間のFD継承だけを確認する手順である。固定Python markerのみを使い、Claude CLI・認証・外部通信・モデル呼び出し・Issue 7 runnerは使わない。`nsenter`は現在のnetnsに入るだけで、共有netns設定を変更しない。bubblewrap内では独立netnsを作る。namespace/mountの起動に失敗したら中止し、条件を緩めない。
+
+```sh
+sudo /usr/bin/python3 - <<'PY'
+import json
+import os
+import signal
+import subprocess
+
+def unique_json_object(pairs):
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError("duplicate JSON key")
+        record[key] = value
+    return record
+
+fd = os.memfd_create("ordior-fd-check", os.MFD_CLOEXEC)
+try:
+    command = [
+        "/usr/bin/nsenter", "--net=/proc/self/ns/net", "--",
+        "/usr/sbin/runuser", "-u", "ordior-verify", "--",
+        "/usr/bin/setpriv", "--no-new-privs",
+        "/usr/bin/bwrap",
+        "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent",
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind", "/lib64", "/lib64",
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        "--json-status-fd", str(fd), "--",
+        "/usr/bin/python3", "-c",
+        "import sys; print('CLI_STDOUT_SENTINEL'); print('CLI_STDERR_SENTINEL', file=sys.stderr)",
+    ]
+    try:
+        if fd <= 2:
+            raise OSError
+        process = subprocess.Popen(
+            command,
+            pass_fds=(fd,),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        records = [
+            json.loads(line, object_pairs_hook=unique_json_object)
+            for line in os.pread(fd, 4096, 0).decode("utf-8").splitlines()
+        ]
+    except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
+        print("wrapper_fd=failed")
+        print("child_stdout=failed")
+        print("child_stderr=failed")
+        print("child_status=failed")
+        raise SystemExit(1)
+finally:
+    os.close(fd)
+
+child_started = False
+child_exit_code = None
+exit_seen = False
+status_malformed = False
+for record in records:
+    if not isinstance(record, dict):
+        status_malformed = True
+        break
+    has_child_pid = "child-pid" in record
+    has_exit_code = "exit-code" in record
+    if has_child_pid and has_exit_code:
+        status_malformed = True
+        break
+    if has_child_pid:
+        value = record["child-pid"]
+        if child_started or exit_seen or type(value) is not int or value <= 0:
+            status_malformed = True
+            break
+        child_started = True
+    elif has_exit_code:
+        value = record["exit-code"]
+        if not child_started or exit_seen or type(value) is not int or not 0 <= value <= 255:
+            status_malformed = True
+            break
+        child_exit_code = value
+        exit_seen = True
+    # bubblewrap 0.9.0 permits unknown members and JSON objects for forward compatibility.
+status_ok = child_started and exit_seen and child_exit_code == 0 and not status_malformed
+print(f"wrapper_fd={'passed' if result.returncode == 0 else 'failed'}")
+print(f"child_stdout={'passed' if result.stdout == 'CLI_STDOUT_SENTINEL\n' else 'failed'}")
+print(f"child_stderr={'passed' if result.stderr == 'CLI_STDERR_SENTINEL\n' else 'failed'}")
+print(f"child_status={'passed' if status_ok else 'failed'}")
+raise SystemExit(0 if result.returncode == 0 and status_ok and result.stdout == "CLI_STDOUT_SENTINEL\n" and result.stderr == "CLI_STDERR_SENTINEL\n" else 1)
+PY
+```
+
+成功条件は4行すべてが`passed`であること。bubblewrap 0.9.0の仕様に合わせ、child-pidとexit-codeの存在・型・値・順序・重複を検査し、未知のJSONオブジェクトや追加メンバーは無視する。`mnt-namespace`、`net-namespace`、`pid-namespace`等のnamespace識別子はstatus metadataとして解釈せず、値もログへ出さない。JSON値とraw stdout/stderrは共有ログへ貼らない。失敗時は結果と撤去状態を記録して停止し、自動再試行や設定変更は行わない。
+
+#### 統合モードの認証と診断
+
+統合モードでは、PTYでClaude Code 2.1.330の`claude auth login --claudeai`を人間が行い、認証状態はプログラムがJSON内で確認して`logged_in`と`auth_method`だけを表示する。認証出力、OAuth URL/code、session ID、quota値、raw quota/error payloadは共有ログへ保存しない。runnerはartifact/account/runtime-path、fixture/probe/identity、namespace/firewall/loopback/resolver/NAT/DNS/egress、bubblewrap/version/auth/trial、logout/cleanupの各固定phase labelとstatusを表示する。CLI起動診断の失敗には固定`error_class`と、取得できた場合の数値`exit_code`だけを記録する。固定Python exec wrapperでCLIの`--version`だけを起動し、exec自体が失敗した場合だけ内部の固定markerで識別する。bubblewrap JSON statusにchild-pidがない失敗はCLI起動と断定せずnamespace/mount系として扱う。分類は`bubblewrap_start_failure`、`namespace_mount_permission_failure`、`cli_exec_failure`、`nonzero_exit`、`timeout`、`version_mismatch`、`unknown`に限定し、marker、raw stdout/stderr、例外詳細は診断ログへ含めない。quotaは固定の`BLOCKED reason=quota`とrejectedの真偽だけを記録する。成功・失敗のいずれでも、認証開始後はlogoutを試み、ログアウト状態、firewall counter、slirp終了、netns解放、一時HOME削除、systemd unit/runtime directoryの終了を確認する。どれかの検証が不成立ならrunnerは失敗する。
+
+共有WSLの`wsl.conf`、共有network namespace、既存firewallは変更しない。Ordior-Verifyは今回の作業後も保持する。WSLディストリビューションの停止・登録解除はこの手順に含めない。
+
+まず人間が選定した専用WSL2環境で、認証を使わないテストを実行する。
+
+```sh
+cd spikes/claude-code
+GO111MODULE=off go test -race ./...
+GO111MODULE=off go vet ./...
+python3 -B -m unittest test_ordior_verify_supervisor.py
+bash -n prepare-ordior-verify-binary.sh run-ordior-verify-outer-isolation.sh
+```
+
+この起動スクリプトは一時HOME内でClaude CodeのversionとOAuth状態を確認し、ログイン後にGo検証バイナリを3回起動する。各起動はモデル呼び出しを伴うプロセス起動1回で、`--max-turns 2`まで複数turnの可能性がある。Sonnetを指定し、セッション永続化と不要な接続を無効化する。利用枠と3回分の起動を見込む。各起動ではGo検証fixtureとSocketを新しく作り、同じ一時HOME内の認証だけを共有する。systemd unitの上限は900秒、supervisorのsetup・認証・試行は合計600秒までとし、logout・NAT停止・namespace解放・一時データ撤去のため300秒を残す。600秒の作業予算を超えると試験は失敗し、残り時間で撤去を試みる。
+
+各起動で親プロセスに表示される固定要求だけに応答する。
+
+| 試行 | 人間の操作 | 期待する結果 |
+| --- | --- | --- |
+| 許可 | `y`を入力 | Go検証バイナリに期待結果`allow`を明示する。承認前は対象・probe markerとも不在。Hookは明示的allowを返し、固定probeはworkspaceへの書込み成功・outsideへの書込み拒否(errno `EACCES`/`EPERM`/`EROFS`)・netns観測を一時markerに記録する。終了判定は期待結果と実承認結果、対象作成、outside不在、marker内容、CLI成功、応答送信、cleanupをすべて照合する。 |
+| 拒否 | `n`を入力 | 期待結果`human_deny`を指定する。Hookの実結果もhuman denyでなければ失敗。Claude結果にdenialがあり、対象・outside・markerはすべて不在。 |
+| 無応答 | 10秒入力しない | 期待結果`timeout`を指定する。Hookの実結果もtimeoutでなければ失敗。Claude結果にdenialがあり、対象・outside・markerはすべて不在。EOFや不正入力はhuman denyと混同せず失敗扱い。 |
+
+コードはSocketを受けなかった場合、承認応答送信失敗、期待結果と実結果の不一致、CLI非成功、quota拒否、deny後の作成、許可後のoutside作成、probe不一致、cleanup失敗を非ゼロ終了にする。netns識別子やセッションID、利用枠の実値、raw quota/error payloadを共有ログへコピーしない。予期しないコマンドが提示された場合は応答せず中断し、sandbox外実行で再試行しない。
+
+0700/0600のSocketとランダム要求IDは同一UIDプロセスに対する認可境界ではない。Hook通信が成立することと、sandboxによるBash書き込み制限は別々に観測する。Claude CodeのHooksは内側sandboxの外で実行されるため、Hook自体は外側OS隔離の範囲で検証する。
+
+runnerは3試行の後（失敗時は可能な限り直ちに）一時HOME内でlogoutを行い、未ログインを確認してからNAT・namespace・一時HOMEを撤去する。Ordior-Verifyディストリビューション自体は保持し、停止・削除しない。このturnでは認証・sudo・モデル試験を実行しないため、runnerの実地動作と撤去結果は未検証である。
 
 次の境界を実装と回帰テストで固定している。
 
@@ -129,6 +327,7 @@ Codex App Server検証と共通なのはGoから公式CLIを起動すること�
 
 - [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
 - [Claude Code Hooks reference: PreToolUse and PermissionRequest](https://code.claude.com/docs/en/hooks#pretooluse)
+- [Claude Code sandboxing](https://code.claude.com/docs/en/sandboxing)
 - [Run Claude Code programmatically](https://code.claude.com/docs/en/headless)
 - [Configure permissions](https://code.claude.com/docs/en/permissions)
 - [Claude Agent SDK](https://docs.anthropic.com/en/docs/claude-code/sdk)
