@@ -15,13 +15,15 @@ import probe
 class GitWorktreeIsolationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="ordior-issue8-", dir="/tmp"))
+        self.fixture = None
+        self.addCleanup(self.cleanup_fixture)
         self.fixture = probe.prepare_fixture(self.root)
 
-    def tearDown(self):
-        if probe.fixture_is_safe_to_remove(self.fixture.home, self.fixture.clone):
+    def cleanup_fixture(self):
+        if probe.fixture_is_safe_to_remove(self.root / "home", self.root / "clone"):
             shutil.rmtree(self.root)
         else:
-            print("fixture_cleanup=retained_locked_or_dirty", file=sys.stderr)
+            print("fixture_cleanup=retained_locked_or_dirty; inspect /tmp/ordior-issue8-*", file=sys.stderr)
 
     def test_worktrees_share_repository_metadata_but_not_worktree_state(self):
         fixture = self.fixture
