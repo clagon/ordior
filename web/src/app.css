@@ -1,0 +1,15 @@
+:root {
+	font-family: Inter, "Noto Sans JP", sans-serif;
+	color: #17231f;
+	background: #f5f7f5;
+	--color-muted: #52615a;
+	--color-surface: #ffffff;
+	--color-border: #d9e0dc;
+	--color-accent: #28634e;
+}
+
+body {
+	min-width: 320px;
+	min-height: 100vh;
+	margin: 0;
+}

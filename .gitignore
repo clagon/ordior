@@ -1,0 +1,7 @@
+/web/node_modules/
+/web/.svelte-kit/
+/internal/site/dist/*
+!/internal/site/dist/.gitkeep
+/dist/
+/ordior
+/ordior-*
